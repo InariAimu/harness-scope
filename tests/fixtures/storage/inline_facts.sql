@@ -1,0 +1,31 @@
+-- Materialize seeded test records into the inline schema used before v10.
+-- Each migration test then removes the fields/tables absent in its historical version.
+CREATE TEMP TABLE old_local AS SELECT * FROM records;
+CREATE TEMP TABLE old_remote AS SELECT * FROM remote_records;
+CREATE TEMP TABLE old_queue AS SELECT * FROM outbox;
+CREATE TEMP TABLE old_times AS SELECT * FROM record_timings;
+DROP VIEW outbox;
+DROP VIEW records;
+DROP VIEW remote_records;
+DROP VIEW record_timings;
+DROP TABLE pending_usage;
+DROP TABLE local_facts;
+DROP TABLE mirror_facts;
+DROP TABLE archive_chunks;
+DROP TABLE timing_rows;
+DROP TABLE timing_names;
+ALTER TABLE usage_index DROP COLUMN list_price;
+ALTER TABLE usage_index DROP COLUMN cache_write_1h;
+ALTER TABLE usage_index DROP COLUMN reasoning;
+DROP TABLE list_prices;
+DROP INDEX usage_request_suffix;
+DROP INDEX account_archive_age;
+DROP INDEX subscription_archive_age;
+CREATE TABLE records(device_id TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,source_path TEXT NOT NULL,PRIMARY KEY(device_id,id));
+CREATE TABLE remote_records(device_id TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(device_id,id));
+CREATE TABLE outbox(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL);
+CREATE TABLE record_timings(device_id TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(device_id,id)) WITHOUT ROWID;
+INSERT INTO records SELECT * FROM old_local;
+INSERT INTO remote_records SELECT * FROM old_remote;
+INSERT INTO outbox SELECT * FROM old_queue;
+INSERT INTO record_timings SELECT * FROM old_times;

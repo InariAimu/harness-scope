@@ -226,11 +226,16 @@ fn v7_projection_upgrade_preserves_facts_settings_and_outbox() {
     let pending = s.pending().unwrap();
     let config = s.config().unwrap();
     s.set_meta("remote_cursor", &42).unwrap();
-    s.conn.execute_batch("DROP TRIGGER usage_index_records_INSERT;DROP TRIGGER usage_index_records_UPDATE;DROP TRIGGER usage_index_remote_records_INSERT;DROP TRIGGER usage_index_remote_records_UPDATE;ALTER TABLE usage_index DROP COLUMN model_usage;PRAGMA user_version=7;").unwrap();
+    s.conn
+        .execute_batch(concat!(
+            include_str!("../../../tests/fixtures/storage/inline_facts.sql"),
+            "ALTER TABLE usage_index DROP COLUMN model_usage;PRAGMA user_version=7;"
+        ))
+        .unwrap();
     drop(s);
     drop(e);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 9);
+    assert_eq!(s.schema_version().unwrap(), 10);
     assert_eq!(s.local_records().unwrap(), original);
     assert_eq!(s.pending().unwrap(), pending);
     assert_eq!(

@@ -43,7 +43,7 @@ struct Fact {
 fn facts(store: &Store, account: &Account, start: i64, end: i64) -> Result<Vec<Fact>> {
     let selection = linked_selection(store, account, start, end)?;
     // Decode only the optional 1h-write subset, and only for rows with cache writes.
-    let mut stmt=store.conn.prepare_cached(&format!("SELECT u.model,u.occurred_at,u.request_count,u.grain,u.input_tokens,u.output_tokens,u.cache_read,u.cache_write,CASE WHEN u.cache_write>0 THEN COALESCE(json_extract(CASE WHEN u.origin='local' THEN r.payload ELSE remote.payload END,'$.tokens.cacheWrite1h'),0) ELSE 0 END FROM usage_index u LEFT JOIN records r ON u.origin='local' AND r.device_id=u.device_id AND r.id=u.id LEFT JOIN remote_records remote ON u.origin='remote' AND remote.device_id=u.device_id AND remote.id=u.id WHERE {}",selection.sql))?;
+    let mut stmt=store.conn.prepare_cached(&format!("SELECT u.model,u.occurred_at,u.request_count,u.grain,u.input_tokens,u.output_tokens,u.cache_read,u.cache_write,u.cache_write_1h FROM usage_index u WHERE {}",selection.sql))?;
     let rows = stmt
         .query_map(params_from_iter(selection.params.iter()), |r| {
             Ok(Fact {

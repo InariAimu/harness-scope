@@ -82,7 +82,7 @@ fn calculate(store: &Store, query: &Query) -> Result<Value> {
             .conn
             .query_row(
                 &format!(
-                    "SELECT payload FROM provider_account_observations o WHERE {} AND seq=?3",
+                    "SELECT observation_text(payload) FROM provider_account_observations o WHERE {} AND seq=?3",
                     history::MEMBERSHIP
                 ),
                 params![query.id, subscription, seq],

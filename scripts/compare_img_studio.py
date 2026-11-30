@@ -10,9 +10,12 @@ import json
 from pathlib import Path
 import sqlite3
 
+from archive_reader import register
+
 
 def connect(path):
     connection = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
+    register(connection)
     connection.execute('BEGIN')
     return connection
 

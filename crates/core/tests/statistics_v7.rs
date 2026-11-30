@@ -106,14 +106,14 @@ fn v6_upgrade_preserves_payloads_quotes_cursors_then_deduplicates_with_sync_tomb
         }
         s.set_meta("remote_cursor", &42).unwrap();
         s.set_meta("test_setting", &json!({"keep":true})).unwrap();
-        s.conn.execute_batch("DROP TABLE record_sources;DROP TABLE record_retire_candidates;DROP TABLE claude_event_bindings;PRAGMA user_version=6;").unwrap();
+        s.conn.execute_batch(concat!(include_str!("../../../tests/fixtures/storage/inline_facts.sql"), "DROP TABLE record_sources;DROP TABLE record_retire_candidates;DROP TABLE claude_event_bindings;PRAGMA user_version=6;")).unwrap();
         s.local_records().unwrap()
     };
     drop(e);
     let e = Engine::open(&p.join("scope.db")).unwrap();
     {
         let s = e.lock().unwrap();
-        assert_eq!(s.schema_version().unwrap(), 9);
+        assert_eq!(s.schema_version().unwrap(), 10);
         assert_eq!(s.local_records().unwrap(), before);
         assert_eq!(s.meta::<u64>("remote_cursor").unwrap(), Some(42));
         assert_eq!(
@@ -422,7 +422,7 @@ fn failed_v6_migration_rolls_back_schema_and_is_retryable() {
     )
     .unwrap();
     let s = Store::open(&p).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 9);
+    assert_eq!(s.schema_version().unwrap(), 10);
     assert_eq!(
         s.conn
             .query_row("SELECT COUNT(*) FROM record_sources", [], |r| r

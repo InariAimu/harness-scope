@@ -42,7 +42,7 @@ docker compose up --build -d
 | `POST /v1/subscriptions/push` | 上传共享订阅和真实采样 |
 | `GET /v1/subscriptions/changes` | 分页下载共享订阅历史 |
 
-健康检查以外的接口需要 Bearer token。当前 schema 为 v9，请求协议为 v4；健康检查声明 `claude_request_timing_v2`、`subscription_history_v1`、`request_tariff_v1` 和 `model_usage_v2` 能力。升级时先更新服务端，再更新各客户端；[Image Studio 模型用量](../docs/GPT_IMG_STUDIO.md)在旧服务端上暂缓上传，其他来源继续同步。
+健康检查以外的接口需要 Bearer token。当前 schema 为 v10，请求协议为 v4；健康检查声明 `claude_request_timing_v2`、`subscription_history_v1`、`request_tariff_v1` 和 `model_usage_v2` 能力。升级时先更新服务端，再更新各客户端；[Image Studio 模型用量](../docs/GPT_IMG_STUDIO.md)在旧服务端上暂缓上传，其他来源继续同步。
 
 客户端仅向声明 `request_tariff_v1` 的服务器上传含条件价表快照的记录，否则保留这些待传项并继续同步普通记录。下载使用 `recordCapabilities=request_tariff_v1`；遇到含新快照的分页时，服务器拒绝未声明该能力的旧客户端，避免其反序列化时丢失规则信息。该能力独立于 schema 和请求协议版本。
 
@@ -125,6 +125,8 @@ v6→v7 使用 [audit_v7.py](deploy/audit_v7.py) 核对纯同步服务器副本�
 v7→v8 使用 [audit_v8.py](deploy/audit_v8.py)：`python3 server/deploy/audit_v8.py BEFORE.db AFTER.db --report migration.json`。该审计要求纯同步服务器的离线一致性副本，逐表比较所有原始事实和同步元数据，并核对旧查询投影不变；仅允许新增初始为空的 `model_usage` 列、更新对应触发器及查询缓存版本加一。先复制备份作为 AFTER，再用对应的 v8 程序执行 `--db AFTER.db --compact`，通过审计后才升级正式库。升级后检查公网 `/health` 同时返回 `schemaVersion: 8` 和 `model_usage_v2`，再核对桌面端积压的模型用量已上传且 Token、费用及供应商快照一致。旧客户端读取含模型用量的分页时必须支持 `model_usage_v2`，否则会收到明确的升级提示。
 
 v8→v9 使用同一 `--db AFTER.db --compact` 入口，在打开查询连接前完成一次 16 KiB 页整理。核对 `PRAGMA user_version` 为 9、`PRAGMA journal_mode` 为 `wal`、`PRAGMA integrity_check` 为 `ok`。以设备、记录 ID 和修订逐条比对 JSON 载荷、变更序号、待传项和订阅采样。包含桌面来源的副本还需还原路径字典并逐行解压扫描缓存对账。同步协议继续为 v4，服务器启动时保留已有来源配置。
+
+v8 或 v9 升至 v10 时，先在一致性副本上运行相同的 `--compact` 入口。纯服务器保留所有 `server_records` 与变化序号。桌面副本另加 `--local`，按日压缩用量并回收空闲页。停止写入、保留旧程序和数据库后，用同一经过验收的程序迁移正式库。核对方法见 [v10 验收](../docs/STORAGE_V10.md#成品验收)。
 
 正式切换前暂停主服务与备份任务，生成最终备份并保留旧二进制，按副本上验证的流程升级。回滚需恢复匹配的旧数据库和程序。不能只替换程序，也不能在未处理 WAL 状态时用旧主文件覆盖在线数据库。
 

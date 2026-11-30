@@ -1,6 +1,7 @@
 mod account_credentials;
 pub mod accounts;
 mod applications;
+mod archive;
 pub mod build_info;
 mod cache_payload;
 mod claude_identity;

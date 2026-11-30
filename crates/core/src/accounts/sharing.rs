@@ -290,7 +290,7 @@ fn cache(store: &Store, o: &Observation, pending: bool) -> Result<bool> {
     let old: Option<String> = store
         .conn
         .query_row(
-            "SELECT payload FROM subscription_observations WHERE id=?",
+            "SELECT observation_text(payload) FROM subscription_observations WHERE id=?",
             [&o.id],
             |r| r.get(0),
         )
@@ -308,7 +308,7 @@ fn cache(store: &Store, o: &Observation, pending: bool) -> Result<bool> {
 pub(super) fn prepare(store: &Store) -> Result<()> {
     store.transaction(|| {
         for item in load(store)?.into_iter().filter(|i| i.account.shared_subscription_id.is_some()) {
-            let mut stmt = store.conn.prepare("SELECT payload FROM provider_account_observations o WHERE account_id=? AND NOT EXISTS(SELECT 1 FROM subscription_observations s WHERE s.id=o.refresh_id)")?;
+            let mut stmt = store.conn.prepare("SELECT observation_text(payload) FROM provider_account_observations o WHERE account_id=? AND NOT EXISTS(SELECT 1 FROM subscription_observations s WHERE s.id=o.refresh_id)")?;
             let rows = stmt.query_map([&item.account.id], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
             for p in rows { enqueue(store, &item.account, &serde_json::from_str(&p)?)?; }
         }
@@ -425,7 +425,7 @@ pub fn apply(store: &Store, response: &Changes) -> Result<()> {
             anyhow::ensure!(subs.iter().any(|s| s.id == o.subscription_id && s.provider == o.provider), "Unknown observation subscription");
             let payload = history::shared_payload(o)?;
             // An echo must not overwrite the original local sample or create a second sample.
-            let existing: Option<String> = store.conn.query_row("SELECT payload FROM provider_account_observations WHERE refresh_id=?",[&o.id],|r|r.get(0)).optional()?;
+            let existing: Option<String> = store.conn.query_row("SELECT observation_text(payload) FROM provider_account_observations WHERE refresh_id=?",[&o.id],|r|r.get(0)).optional()?;
             if let Some(p) = existing {
                 let p: Value = serde_json::from_str(&p)?;
                 anyhow::ensure!(p["accountId"] == o.account_id && p["observedAtMs"] == o.observed_at_ms && p["data"] == o.data, "Observation collides with local history");
@@ -467,7 +467,7 @@ pub(crate) fn sync(
         let request = {
             let s = engine.lock()?;
             // 50 maximum-size observations plus descriptors stay below the decoded 5 MiB limit.
-            let mut stmt = s.conn.prepare("SELECT payload FROM subscription_observations WHERE pending=1 ORDER BY id LIMIT 50")?;
+            let mut stmt = s.conn.prepare("SELECT observation_text(payload) FROM subscription_observations WHERE pending=1 ORDER BY id LIMIT 50")?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;

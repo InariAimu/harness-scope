@@ -289,7 +289,7 @@ pub fn apply_changes(store: &Store, response: &ChangesResponse) -> Result<()> {
         for change in &response.changes{
             let r=&change.record;validate_record(r)?;
             if r.device_id==own{continue}
-            let changed=store.conn.execute("INSERT INTO remote_records(device_id,id,revision,payload) VALUES(?1,?2,?3,?4) ON CONFLICT(device_id,id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload WHERE excluded.revision>remote_records.revision",params![r.device_id,r.id,r.revision,serde_json::to_string(r)?])?;
+            let changed=store.conn.execute("INSERT INTO mirror_facts(device_id,id,revision,payload) VALUES(?1,?2,?3,?4) ON CONFLICT(device_id,id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,chunk_id=NULL,slot=NULL WHERE excluded.revision>mirror_facts.revision",params![r.device_id,r.id,r.revision,serde_json::to_string(r)?])?;
             if changed>0 { store.save_record_timing(&r.device_id,&r.id,r.timing.as_ref())?; }
         }
         store.set_meta("download_cursor",&response.next_cursor)?;

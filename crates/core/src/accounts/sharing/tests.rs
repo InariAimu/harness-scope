@@ -371,11 +371,11 @@ fn v5_upgrade_preserves_device_and_existing_history_before_explicit_backfill() {
     {
         let s = e.lock().unwrap();
         device = s.device_id().unwrap();
-        s.conn.execute_batch("DROP TABLE subscription_observations; DROP TABLE shared_subscriptions; DROP TABLE server_subscription_observations; PRAGMA user_version=5;").unwrap();
+        s.conn.execute_batch(concat!(include_str!("../../../../../tests/fixtures/storage/inline_facts.sql"), "DROP TABLE subscription_observations; DROP TABLE shared_subscriptions; DROP TABLE server_subscription_observations; PRAGMA user_version=5;")).unwrap();
     }
     drop(e);
     let e = Engine::open(&dir.path().join("scope.db")).unwrap();
-    assert_eq!(e.lock().unwrap().schema_version().unwrap(), 9);
+    assert_eq!(e.lock().unwrap().schema_version().unwrap(), 10);
     assert_eq!(e.lock().unwrap().device_id().unwrap(), device);
     assert_eq!(history_rows(&e, id), before);
     bind(&e, &view, "new");

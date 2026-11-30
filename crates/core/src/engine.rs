@@ -121,6 +121,9 @@ impl Engine {
     /// Offline service maintenance shares the upgrade's single VACUUM window.
     pub fn compact_database(path: &Path, initialize_sources: bool) -> Result<()> {
         let (store, _) = Self::prepare_store(path, initialize_sources)?;
+        if initialize_sources {
+            while crate::archive::maintain(&store)? {}
+        }
         crate::schema_v9::compact(&store, initialize_sources, true)?;
         let busy: bool = store
             .conn
@@ -454,7 +457,7 @@ impl Engine {
                             "DELETE FROM record_timings WHERE device_id<>?1",
                             [s.device_id()?],
                         )?;
-                        s.conn.execute("DELETE FROM remote_records", [])?;
+                        s.conn.execute_batch("DELETE FROM mirror_facts; DELETE FROM archive_chunks WHERE origin='remote';")?;
                         s.set_meta("download_cursor", &0i64)?;
                         s.set_meta("remote_instance_id", &String::new())?;
                         s.set_meta("remote_schema_version", &Option::<u32>::None)?;
@@ -1545,7 +1548,9 @@ impl Engine {
                     "DELETE FROM record_timings WHERE device_id<>?1",
                     [s.device_id()?],
                 )?;
-                s.conn.execute("DELETE FROM remote_records", [])?;
+                s.conn.execute_batch(
+                    "DELETE FROM mirror_facts; DELETE FROM archive_chunks WHERE origin='remote';",
+                )?;
                 s.set_meta("download_cursor", &0i64)?;
                 s.set_meta("remote_instance_id", &first.server_instance_id)?;
                 s.requeue_all()
@@ -1700,6 +1705,9 @@ impl Engine {
                 .map(|c| c.scan_interval_seconds)
                 .unwrap_or(60);
             let _ = engine.scan(false);
+            if let Err(error) = engine.lock().and_then(|s| crate::archive::maintain(&s)) {
+                eprintln!("Archive maintenance deferred: {error:#}");
+            }
             if engine
                 .lock()
                 .and_then(|s| s.config())

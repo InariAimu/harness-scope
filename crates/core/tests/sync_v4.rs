@@ -74,7 +74,10 @@ fn v3_backfill_preserves_facts_identity_and_pending_revisions_and_runs_once() {
         s.upsert(record(&old.device_id, "missing"), "original-source")
             .unwrap();
         s.conn
-            .execute_batch("DELETE FROM outbox; PRAGMA user_version=3;")
+            .execute_batch(concat!(
+                include_str!("../../../tests/fixtures/storage/inline_facts.sql"),
+                "DELETE FROM outbox; PRAGMA user_version=3;"
+            ))
             .unwrap();
     }
     let s = Store::open(&path).unwrap();
@@ -125,7 +128,7 @@ fn legacy_change_migration_preserves_cursor_and_reclaims_duplicate_payloads() {
             )
             .unwrap();
     }
-    s.conn.execute_batch("UPDATE sqlite_sequence SET seq=100 WHERE name='server_changes'; PRAGMA user_version=3;").unwrap();
+    s.conn.execute_batch(concat!(include_str!("../../../tests/fixtures/storage/inline_facts.sql"), "UPDATE sqlite_sequence SET seq=100 WHERE name='server_changes'; PRAGMA user_version=3;")).unwrap();
     let instance = s.meta::<String>("server_instance_id").unwrap();
     drop(s);
     let s = Store::open(&path).unwrap();
@@ -256,7 +259,12 @@ fn invalid_backfill_rolls_back_schema_and_payload_changes() {
     let mut invalid = timing();
     invalid.duration_ms = -1;
     s.save_timing("a", Some(&invalid)).unwrap();
-    s.conn.execute_batch("PRAGMA user_version=3").unwrap();
+    s.conn
+        .execute_batch(concat!(
+            include_str!("../../../tests/fixtures/storage/inline_facts.sql"),
+            "PRAGMA user_version=3"
+        ))
+        .unwrap();
     drop(s);
     assert!(Store::open(&path).is_err());
     let conn = rusqlite::Connection::open(&path).unwrap();

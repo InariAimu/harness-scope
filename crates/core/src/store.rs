@@ -6,12 +6,17 @@ use std::{path::Path, time::Duration};
 
 pub struct Store {
     pub conn: Connection,
+    pub(crate) range_cache: Option<std::cell::RefCell<crate::query::range_cache::RangeCache>>,
 }
 impl Store {
     pub(crate) fn reader(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        Ok(Self { conn })
+        crate::archive::register(&conn)?;
+        Ok(Self {
+            conn,
+            range_cache: Some(Default::default()),
+        })
     }
     pub fn usage_version(&self) -> Result<i64> {
         Ok(self
@@ -30,15 +35,19 @@ impl Store {
             std::fs::create_dir_all(parent)?
         }
         let conn = Connection::open(path)?;
+        crate::archive::register(&conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "page_size", crate::schema_v9::PAGE_SIZE)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?;
         let migration = (|| -> Result<()> {
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             anyhow::ensure!(
-                version <= 9,
+                version <= 10,
                 "Database schema is newer than this application"
             );
+            if version == 10 {
+                return Ok(());
+            }
             let existing: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table') OR (SELECT page_size FROM pragma_page_size)<>?1",
                 [crate::schema_v9::PAGE_SIZE],
@@ -51,7 +60,15 @@ impl Store {
             crate::query_store::install(&conn, version)?;
             crate::upgrade::install(&conn, version)?;
             crate::schema_v7::migrate(&conn, version)?;
-            conn.execute_batch("PRAGMA user_version=9;")?;
+            conn.execute_batch(include_str!("schema_v10.sql"))?;
+            crate::query_store::install_v10(&conn)?;
+            if existing {
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta VALUES('storage_v9_compaction_pending','true')",
+                    [],
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version=10;")?;
             Ok(())
         })();
         if let Err(error) = migration {
@@ -59,7 +76,10 @@ impl Store {
             return Err(error);
         }
         conn.execute_batch("COMMIT")?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            range_cache: None,
+        };
         if store.meta::<String>("device_id")?.is_none() {
             store.set_meta("device_id", &uuid::Uuid::new_v4().to_string())?
         }
@@ -125,7 +145,10 @@ impl Store {
             .query_row([path], |r| r.get(0))?)
     }
     /// Call under a transaction when coordinating multiple facts and scan state.
-    pub fn upsert(&self, mut record: UsageRecord, source_path: &str) -> Result<bool> {
+    pub fn upsert(&self, record: UsageRecord, source_path: &str) -> Result<bool> {
+        self.transaction(|| self.upsert_inner(record, source_path))
+    }
+    fn upsert_inner(&self, mut record: UsageRecord, source_path: &str) -> Result<bool> {
         if record.deleted {
             self.conn.execute(
                 "DELETE FROM record_sources WHERE device_id=?1 AND record_id=?2",
@@ -144,8 +167,8 @@ impl Store {
             record.revision = 1
         }
         let payload = serde_json::to_string(&record)?;
-        self.conn.execute("INSERT INTO records(device_id,id,revision,payload,source_path) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(device_id,id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,source_path=excluded.source_path",params![record.device_id,record.id,record.revision,payload,source_path])?;
-        self.conn.execute("INSERT INTO outbox(id,revision,payload) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",params![record.id,record.revision,payload])?;
+        self.conn.execute("INSERT INTO local_facts(device_id,id,revision,payload,path_id,caps) VALUES(?1,?2,?3,?4,?5,usage_caps(?4)) ON CONFLICT(device_id,id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,path_id=excluded.path_id,caps=excluded.caps,chunk_id=NULL,slot=NULL",params![record.device_id,record.id,record.revision,payload,self.source_path_id(source_path)?])?;
+        self.conn.execute("INSERT INTO pending_usage(id,revision,caps) SELECT id,revision,caps FROM local_facts WHERE device_id=?1 AND id=?2 ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,caps=excluded.caps,fallback=NULL WHERE pending_usage.fallback IS NULL",params![record.device_id,record.id])?;
         self.save_record_timing(&record.device_id, &record.id, record.timing.as_ref())?;
         Ok(true)
     }
@@ -210,7 +233,10 @@ impl Store {
         timing: Option<&UsageTiming>,
     ) -> Result<()> {
         if let Some(timing) = timing {
-            self.conn.execute("INSERT INTO record_timings(device_id,id,payload) VALUES(?1,?2,?3) ON CONFLICT(device_id,id) DO UPDATE SET payload=excluded.payload WHERE record_timings.payload<>excluded.payload", params![device,id,serde_json::to_string(timing)?])?;
+            self.conn.execute(
+                "INSERT INTO record_timings(device_id,id,payload) VALUES(?1,?2,?3)",
+                params![device, id, serde_json::to_string(timing)?],
+            )?;
         } else {
             self.conn.execute(
                 "DELETE FROM record_timings WHERE device_id=?1 AND id=?2",
@@ -277,37 +303,49 @@ impl Store {
         request_tariff: bool,
         model_usage: bool,
     ) -> Result<Vec<UsageRecord>> {
-        self.read_records(&format!("SELECT payload FROM outbox WHERE ({} OR NOT (json_extract(payload,'$.harness')='claude' AND (json_extract(payload,'$.timing') IS NOT NULL OR json_extract(payload,'$.requestMetadata') IS NOT NULL))) AND ({} OR json_extract(payload,'$.cost.snapshot.requestTariff') IS NULL) AND ({} OR json_extract(payload,'$.modelUsage') IS NULL) ORDER BY id LIMIT 200", u8::from(claude_metadata), u8::from(request_tariff),u8::from(model_usage)))
+        let supported = u8::from(claude_metadata)
+            | (u8::from(request_tariff) << 1)
+            | (u8::from(model_usage) << 2);
+        self.read_records(&format!("SELECT o.payload FROM (SELECT id FROM pending_usage WHERE (caps & ~{supported})=0 ORDER BY id LIMIT 200) q JOIN outbox o ON o.id=q.id ORDER BY q.id"))
     }
-    pub fn pending_model_usage_count(&self) -> Result<u64> {
+    fn pending_capability(&self, bit: i64) -> Result<u64> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM outbox WHERE json_extract(payload,'$.modelUsage') IS NOT NULL",
-            [],
+            "SELECT COUNT(*) FROM pending_usage WHERE (caps & ?) != 0",
+            [bit],
             |r| r.get(0),
         )?)
     }
+    pub fn pending_model_usage_count(&self) -> Result<u64> {
+        self.pending_capability(4)
+    }
     pub fn pending_request_tariff_count(&self) -> Result<u64> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox WHERE json_extract(payload,'$.cost.snapshot.requestTariff') IS NOT NULL", [], |r| r.get(0))?)
+        self.pending_capability(2)
     }
     pub fn pending_claude_metadata_count(&self) -> Result<u64> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM outbox WHERE json_extract(payload,'$.harness')='claude' AND (json_extract(payload,'$.timing') IS NOT NULL OR json_extract(payload,'$.requestMetadata') IS NOT NULL)", [], |r| r.get(0))?)
+        self.pending_capability(1)
     }
     pub fn ack(&self, acks: &[Ack]) -> Result<()> {
-        for ack in acks {
-            self.conn.execute(
-                "DELETE FROM outbox WHERE id=?1 AND revision=?2",
-                params![ack.id, ack.revision],
-            )?;
-        }
-        Ok(())
+        self.transaction(|| {
+            let own=self.device_id()?;
+            for ack in acks {
+                // A legacy queue entry can refer to different bytes from the current
+                // fact. Keep it until ACK, then publish any newer authoritative revision.
+                self.conn.execute("UPDATE pending_usage AS q SET (revision,caps,fallback)=(
+                    SELECT f.revision,f.caps,NULL FROM local_facts f WHERE f.device_id=?3 AND f.id=q.id)
+                    WHERE q.id=?1 AND q.revision=?2 AND q.fallback IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM local_facts f WHERE f.device_id=?3 AND f.id=q.id AND f.revision>q.revision)",params![ack.id,ack.revision,own])?;
+                self.conn.execute("DELETE FROM pending_usage WHERE id=?1 AND revision=?2",params![ack.id,ack.revision])?;
+            }
+            Ok(())
+        })
     }
     pub fn pending_count(&self) -> Result<u64> {
         Ok(self
             .conn
-            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
+            .query_row("SELECT COUNT(*) FROM pending_usage", [], |r| r.get(0))?)
     }
     pub fn requeue_all(&self) -> Result<()> {
-        self.conn.execute("INSERT INTO outbox(id,revision,payload) SELECT id,revision,payload FROM records WHERE device_id=?1 ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",[self.device_id()?])?;
+        self.conn.execute("INSERT INTO pending_usage(id,revision,caps) SELECT f.id,f.revision,f.caps FROM local_facts f WHERE f.device_id=?1 ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,caps=excluded.caps,fallback=NULL WHERE excluded.revision>pending_usage.revision AND pending_usage.fallback IS NULL",[self.device_id()?])?;
         Ok(())
     }
     pub fn transaction<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {

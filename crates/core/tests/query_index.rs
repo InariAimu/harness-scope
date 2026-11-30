@@ -128,7 +128,7 @@ fn version_one_upgrade_preserves_facts_outbox_and_exact_costs_and_restarts_once(
         s.conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
 }
 
@@ -228,7 +228,7 @@ fn pagination_does_not_decode_unselected_snapshots_or_unrelated_timings() {
             s.upsert(record(&device, id, AT), "source").unwrap();
         }
         s.upsert(record(&device, "old", AT - 1), "source").unwrap();
-        s.conn.execute("UPDATE records SET payload=json_set(payload,'$.cost.snapshot',json('{\"unreadable\":true}')) WHERE id='old'",[]).unwrap();
+        s.conn.execute("UPDATE local_facts SET payload=json_set(payload,'$.cost.snapshot',json('{\"unreadable\":true}')) WHERE id='old'",[]).unwrap();
         s.conn
             .execute(
                 "INSERT INTO record_timings VALUES(?1,'old','invalid json')",
@@ -405,4 +405,170 @@ fn changing_the_collection_interval_wakes_the_single_background_collector() {
     while Arc::strong_count(&e) > 1 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn archive_cutoff_failure_retry_and_cold_queries_preserve_sync_authority() {
+    use chrono::{Days, TimeZone, Utc};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daily.db");
+    let s = Store::open(&path).unwrap();
+    let own = s.device_id().unwrap();
+    let mut config = s.config().unwrap();
+    config.timezone = "UTC".into();
+    s.set_meta("config", &config).unwrap();
+    let cutoff = Utc
+        .from_utc_datetime(
+            &Utc::now()
+                .date_naive()
+                .checked_sub_days(Days::new(30))
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap(),
+        )
+        .timestamp();
+    let mut old = record(&own, "old", cutoff - 1);
+    for r in [
+        old.clone(),
+        record(&own, "second", cutoff - 1),
+        record(&own, "warm", cutoff),
+    ] {
+        s.upsert(r, "fixture").unwrap();
+    }
+    let before = s.usage_version().unwrap();
+    let queued = s.pending().unwrap();
+    s.conn.execute_batch("CREATE TRIGGER fail_archive BEFORE UPDATE OF chunk_id ON local_facts WHEN NEW.slot=1 BEGIN SELECT RAISE(ABORT,'disk full'); END;").unwrap();
+    drop(s);
+    assert!(Engine::compact_database(&path, true).is_err());
+    let s = Store::open(&path).unwrap();
+    assert_eq!(
+        s.conn
+            .query_row("SELECT count(*) FROM archive_chunks", [], |r| r
+                .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    s.conn.execute_batch("DROP TRIGGER fail_archive").unwrap();
+    drop(s);
+    Engine::compact_database(&path, true).unwrap();
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.usage_version().unwrap(), before);
+    assert_eq!(s.pending().unwrap(), queued);
+    assert_eq!(
+        s.conn
+            .query_row(
+                "SELECT count(*) FROM local_facts WHERE chunk_id IS NOT NULL",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(s.record("old").unwrap(), Some(old.clone()));
+    let detail = json!({"requestId":format!("{own}|old")});
+    let expected = query::query(&s, "detail", &detail).unwrap();
+    s.conn
+        .execute_batch("SAVEPOINT damage; UPDATE archive_chunks SET data=zeroblob(length(data));")
+        .unwrap();
+    assert!(query::query(&s, "detail", &detail).is_err());
+    let logs = query::query(&s, "logs", &json!({})).unwrap();
+    assert!(logs["data"].as_array().unwrap().contains(&expected));
+    assert_eq!(
+        query::query(&s, "summary", &json!({})).unwrap()["totalRequests"],
+        3
+    );
+    s.conn
+        .execute_batch("ROLLBACK TO damage; RELEASE damage;")
+        .unwrap();
+    old.deleted = true;
+    s.upsert(old, "fixture").unwrap();
+    s.ack(&[Ack {
+        id: "old".into(),
+        revision: 1,
+    }])
+    .unwrap();
+    assert!(s
+        .pending()
+        .unwrap()
+        .iter()
+        .any(|r| r.id == "old" && r.deleted && r.revision == 2));
+    s.requeue_all().unwrap();
+    assert_eq!(s.pending_count().unwrap(), 3);
+    assert!(s.record("second").unwrap().is_some());
+}
+
+#[test]
+fn cached_windows_follow_partial_minutes_revisions_and_display_timezone() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(&dir.path().join("ranges.db")).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let start = now - now.rem_euclid(60) - 7200;
+    let own = e.lock().unwrap().device_id().unwrap();
+    for (i, offset) in [1, 14, 35, 3612, 3619, 7199].into_iter().enumerate() {
+        e.lock()
+            .unwrap()
+            .upsert(record(&own, &i.to_string(), start + offset), "test")
+            .unwrap();
+    }
+    let verify = |kind: &str, lo, hi| {
+        let args = json!({"startDate":lo,"endDate":hi});
+        let expected = query::query(&e.lock().unwrap(), kind, &args).unwrap();
+        for _ in 0..3 {
+            assert_eq!(q(&e, kind, args.clone()), expected);
+        }
+    };
+    verify("summary", start, start + 7200);
+    verify("trends", start + 15, start + 7200);
+    verify("summary", start + 16, start + 3615);
+    let mut correction = record(&own, "0", start + 7200);
+    correction.deleted = true;
+    e.lock().unwrap().upsert(correction, "test").unwrap();
+    verify("summary", start, start + 7200);
+    let s = e.lock().unwrap();
+    let mut config = s.config().unwrap();
+    config.timezone = "America/New_York".into();
+    s.set_meta("config", &config).unwrap();
+    drop(s);
+    verify("trends", start - 86400, start + 7200);
+}
+
+#[test]
+fn unmatched_legacy_outbox_survives_requeue_and_revisions_until_its_own_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-queue.db");
+    let s = Store::open(&path).unwrap();
+    let own = s.device_id().unwrap();
+    let original = record(&own, "queued", AT);
+    s.upsert(original.clone(), "old").unwrap();
+    let mut updated = original.clone();
+    updated.tokens.input += 1;
+    s.upsert(updated.clone(), "old").unwrap();
+    s.conn
+        .execute_batch(include_str!(
+            "../../../tests/fixtures/storage/inline_facts.sql"
+        ))
+        .unwrap();
+    s.conn
+        .execute(
+            "UPDATE outbox SET revision=1,payload=?",
+            [serde_json::to_string(&original).unwrap()],
+        )
+        .unwrap();
+    s.conn.execute_batch("PRAGMA user_version=9").unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    s.requeue_all().unwrap();
+    updated.tokens.input += 1;
+    s.upsert(updated, "old").unwrap();
+    assert_eq!(s.pending().unwrap(), vec![original]);
+    let ack = |revision| Ack {
+        id: "queued".into(),
+        revision,
+    };
+    s.ack(&[ack(2)]).unwrap();
+    assert_eq!(s.pending().unwrap()[0].revision, 1);
+    s.ack(&[ack(1), ack(1)]).unwrap();
+    assert_eq!(s.pending().unwrap()[0].revision, 3);
+    s.ack(&[ack(3)]).unwrap();
+    assert_eq!(s.pending_count().unwrap(), 0);
 }

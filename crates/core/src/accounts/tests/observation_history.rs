@@ -275,7 +275,7 @@ fn repeated_commit_identity_is_idempotent_and_existing_v4_database_installs_hist
         let store = engine.lock().unwrap();
         let item = load(&store).unwrap().remove(0);
         super::super::history::record(&store, &item, Utc::now(), "UTC").unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
     }
     assert_eq!(
         history(&engine, id)["observations"]
@@ -290,7 +290,10 @@ fn repeated_commit_identity_is_idempotent_and_existing_v4_database_installs_hist
         .lock()
         .unwrap()
         .conn
-        .execute_batch("DROP TABLE provider_account_observations;")
+        .execute_batch(concat!(
+            include_str!("../../../../../tests/fixtures/storage/inline_facts.sql"),
+            "DROP TABLE provider_account_observations; PRAGMA user_version=4;"
+        ))
         .unwrap();
     drop(engine);
     let engine = Engine::open(&directory.path().join("scope.db")).unwrap();

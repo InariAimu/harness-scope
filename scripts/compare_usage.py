@@ -13,10 +13,13 @@ import json
 from pathlib import Path
 import sqlite3
 
+from archive_reader import register
+
 
 def connect(path):
     conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    register(conn)
     conn.execute("PRAGMA query_only=ON")
     conn.execute("BEGIN")  # all tables belong to one consistent WAL snapshot
     return conn

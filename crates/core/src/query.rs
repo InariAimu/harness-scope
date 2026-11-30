@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, str::FromStr};
 
+pub(crate) mod range_cache;
 mod speed;
 
 struct SummaryValue<'a> {
@@ -146,6 +147,28 @@ impl SummaryAccumulator {
             self.unpriced += r.count + model_count;
             self.unpriced_tokens += r.tokens.total();
         }
+    }
+    fn merge(&mut self, other: &Self) {
+        self.model_usage_count += other.model_usage_count;
+        self.incomplete_usage_count += other.incomplete_usage_count;
+        self.upper_bound_count += other.upper_bound_count;
+        self.priced_request_count += other.priced_request_count;
+        self.request_cost += other.request_cost;
+        self.cache_hit_rate_input_tokens += other.cache_hit_rate_input_tokens;
+        self.cache_hit_rate_read_tokens += other.cache_hit_rate_read_tokens;
+        self.count += other.count;
+        self.cost += other.cost;
+        self.known += other.known;
+        self.success += other.success;
+        self.unpriced += other.unpriced;
+        self.unpriced_tokens += other.unpriced_tokens;
+        self.subscription += other.subscription;
+        self.tokens.input += other.tokens.input;
+        self.tokens.output += other.tokens.output;
+        self.tokens.cache_read += other.tokens.cache_read;
+        self.tokens.cache_write += other.tokens.cache_write;
+        self.cache_breakdown_unknown |= other.cache_breakdown_unknown;
+        self.converted |= other.converted;
     }
     fn finish(&self) -> Value {
         let t = &self.tokens;
@@ -317,6 +340,22 @@ struct TrendAccumulator {
     models: BTreeMap<String, SummaryAccumulator>,
 }
 
+impl TrendAccumulator {
+    fn add_row(&mut self, row: &Row) {
+        self.summary.add_row(row);
+        self.models
+            .entry(row.model.clone())
+            .or_default()
+            .add_row(row);
+    }
+    fn merge(&mut self, other: &Self) {
+        self.summary.merge(&other.summary);
+        for (model, summary) in &other.models {
+            self.models.entry(model.clone()).or_default().merge(summary);
+        }
+    }
+}
+
 fn trends(
     store: &Store,
     selection: &Selection,
@@ -339,33 +378,39 @@ fn trends(
     } else {
         end_day.signed_duration_since(start_day).num_days() + 1
     };
-    let mut groups: BTreeMap<i64, TrendAccumulator> = BTreeMap::new();
-    selection.visit_rows(store, false, false, |r| {
-        if !legacy_allowed(
-            &r.grain,
-            r.legacy_date.as_deref(),
-            r.legacy_timezone.as_deref(),
-            start,
-            end,
-            timezone,
-        ) {
-            return Ok(());
-        }
-        let bucket = if hourly {
-            ((r.occurred_at - start) / 3600).min(count - 1)
+    let bucket_for = |at: i64| {
+        if hourly {
+            (at.saturating_sub(start) / 3600).min(count - 1)
         } else {
-            // The complete-day guard uses a rollup's original timezone. Its
-            // displayed bucket must still belong to the configured query zone.
-            let day = local(r.occurred_at)?.date_naive();
-            day.signed_duration_since(start_day).num_days()
-        };
-        if (0..count).contains(&bucket) {
-            let group = groups.entry(bucket).or_default();
-            group.summary.add_row(&r);
-            group.models.entry(r.model.clone()).or_default().add_row(&r);
+            timezone.timestamp_opt(at, 0).single().map_or(-1, |d| {
+                d.date_naive().signed_duration_since(start_day).num_days()
+            })
         }
-        Ok(())
-    })?;
+    };
+    let mut groups = if let Some(groups) =
+        range_cache::aggregate(store, selection, timezone, start, end, bucket_for)?
+    {
+        groups
+    } else {
+        let mut groups = BTreeMap::<i64, TrendAccumulator>::new();
+        selection.visit_rows(store, false, false, |r| {
+            if legacy_allowed(
+                &r.grain,
+                r.legacy_date.as_deref(),
+                r.legacy_timezone.as_deref(),
+                start,
+                end,
+                timezone,
+            ) {
+                let key = bucket_for(r.occurred_at);
+                if (0..count).contains(&key) {
+                    groups.entry(key).or_default().add_row(&r);
+                }
+            }
+            Ok(())
+        })?;
+        groups
+    };
     let mut rows = Vec::new();
     for bucket in 0..count {
         let date = if hourly {
@@ -463,9 +508,15 @@ pub fn query(store: &Store, kind: &str, args: &Value) -> Result<Value> {
         return Ok(json!(false));
     }
     if kind == "logs" {
-        return logs(store, &selection, args, end_to_end);
+        return logs(store, &selection, args, (start, end), end_to_end);
     }
     if kind == "detail" {
+        selection
+            .sql
+            .push_str(" AND substr(u.device_id||'|'||u.id,-16)=substr(?,-16)");
+        selection
+            .params
+            .push(args["requestId"].as_str().unwrap_or("").to_owned().into());
         selection.equal(
             "u.device_id||'|'||u.id",
             args["requestId"].as_str().unwrap_or(""),
@@ -492,6 +543,13 @@ pub fn query(store: &Store, kind: &str, args: &Value) -> Result<Value> {
         "speedTrends" => speed::trends(store, &selection, start, end),
         "speedDaily" => speed::daily(store, &selection, start, end, timezone),
         "summary" | "todaySummary" | "summaryByApp" | "sources" => {
+            if matches!(kind, "summary" | "todaySummary") {
+                if let Some(mut groups) =
+                    range_cache::aggregate(store, &selection, timezone, start, end, |_| 0)?
+                {
+                    return Ok(groups.remove(&0).unwrap_or_default().summary.finish());
+                }
+            }
             let mut groups: BTreeMap<String, SummaryAccumulator> = BTreeMap::new();
             if matches!(kind, "summary" | "todaySummary") {
                 groups.insert(String::new(), SummaryAccumulator::default());
@@ -696,15 +754,29 @@ fn read_log(
     let timing: Option<UsageTiming> = timing.map(|s| serde_json::from_str(&s)).transpose()?;
     Ok(log(&record, timing.as_ref(), end_to_end))
 }
-fn logs(store: &Store, selection: &Selection, args: &Value, end_to_end: bool) -> Result<Value> {
+fn logs(
+    store: &Store,
+    selection: &Selection,
+    args: &Value,
+    range: (i64, i64),
+    end_to_end: bool,
+) -> Result<Value> {
     use rusqlite::{params_from_iter, types::Value as SqlValue};
     let condition = format!("{} AND u.grain='event'", selection.sql);
+    let count_selection;
+    let count_filter = if args["scope"] == "all" {
+        count_selection = Selection::for_range(store, args, range.0, range.1, true)?;
+        &count_selection
+    } else {
+        selection
+    };
     let total: u64 = store
         .conn
         .prepare_cached(&format!(
-            "SELECT COUNT(*) FROM usage_index u WHERE {condition}"
+            "SELECT COUNT(*) FROM usage_index u WHERE {} AND u.grain='event'",
+            count_filter.sql
         ))?
-        .query_row(params_from_iter(selection.params.iter()), |r| r.get(0))?;
+        .query_row(params_from_iter(count_filter.params.iter()), |r| r.get(0))?;
     let page = args["page"].as_u64().unwrap_or(0);
     let size = args["pageSize"].as_u64().unwrap_or(20).clamp(1, 200);
     let mut params = selection.params.clone();
@@ -712,20 +784,30 @@ fn logs(store: &Store, selection: &Selection, args: &Value, end_to_end: bool) ->
         SqlValue::Integer(size as i64),
         SqlValue::Integer(page.saturating_mul(size).min(i64::MAX as u64) as i64),
     ]);
-    let mut stmt=store.conn.prepare_cached(&format!("SELECT u.origin,u.device_id,u.id FROM usage_index u WHERE {condition} ORDER BY u.occurred_at DESC,u.id LIMIT ? OFFSET ?"))?;
-    let keys = stmt
-        .query_map(params_from_iter(params.iter()), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let rows = keys
-        .iter()
-        .map(|(origin, device, id)| read_log(store, origin, device, id, end_to_end))
-        .collect::<Result<Vec<_>>>()?;
+    // Assemble only fields consumed by log(), using the same renderer as full detail.
+    let mut stmt=store.conn.prepare_cached(&format!("WITH page AS MATERIALIZED (
+      SELECT u.* FROM usage_index u WHERE {condition} ORDER BY u.occurred_at DESC,u.id LIMIT ? OFFSET ?
+      ) SELECT json_object(
+      'deviceId',u.device_id,'id',u.id,'harness',u.harness,'provider',u.provider,
+      'parserVersion','','occurredAt',u.occurred_at,'model',u.model,'grain',u.grain,'count',u.request_count,
+      'tokens',json_object('input',u.input_tokens,'output',u.output_tokens,'cacheRead',u.cache_read,
+        'cacheWrite',u.cache_write,'cacheWrite1h',u.cache_write_1h,'reasoning',u.reasoning),
+      'cost',json_set(p.payload,'$.amountUsd',u.amount_usd,'$.pricedAt',0),
+      'recordSource',u.record_source,'revision',0,'deleted',json('false'),'statusCode',u.status_code,
+      'requestMetadata',json(u.request_metadata),'modelUsage',json(u.model_usage)),t.payload
+      FROM page u JOIN list_prices p ON p.id=u.list_price
+      LEFT JOIN record_timings t ON t.device_id=u.device_id AND t.id=u.id
+      ORDER BY u.occurred_at DESC,u.id"))?;
+    let mut cursor = stmt.query(params_from_iter(params.iter()))?;
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next()? {
+        let record = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+        let timing = row
+            .get::<_, Option<String>>(1)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?;
+        rows.push(log(&record, timing.as_ref(), end_to_end));
+    }
     Ok(json!({"data":rows,"total":total,"page":page,"pageSize":size}))
 }
 fn detail(store: &Store, selection: &Selection, end_to_end: bool) -> Result<Value> {

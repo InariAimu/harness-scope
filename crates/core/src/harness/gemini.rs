@@ -22,7 +22,7 @@ fn supported(path: &Path) -> bool {
 }
 
 fn remember(message: &Value, usage: &mut BTreeMap<String, Value>) -> bool {
-    if !message["id"].as_str().is_some_and(|id| !id.is_empty())
+    if message["id"].as_str().is_none_or(str::is_empty)
         || !matches!(
             message["type"].as_str(),
             Some("user" | "gemini" | "info" | "error" | "warning")

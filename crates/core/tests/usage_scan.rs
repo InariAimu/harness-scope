@@ -456,7 +456,7 @@ fn v8_upgrade_rolls_back_then_retries_compaction_after_reader_closes() {
     let busy = Engine::open(&path).unwrap();
     {
         let s = busy.lock().unwrap();
-        assert_eq!(s.schema_version().unwrap(), 9);
+        assert_eq!(s.schema_version().unwrap(), 10);
         assert_eq!(s.meta("storage_v9_compaction_pending").unwrap(), Some(true));
         assert_eq!(
             s.conn

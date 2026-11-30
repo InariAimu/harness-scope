@@ -18,6 +18,7 @@
 | --- | --- |
 | [开发与构建](DEVELOPMENT.md) | 环境、桌面与浏览器开发、Windows 构建、版本和产物管理 |
 | [架构与数据契约](ARCHITECTURE.md) | 模块边界、事实与投影、价格快照、同步和数据版本 |
+| [v10 用量按日归档](STORAGE_V10.md) | 第 31 天起封存原文、界面快读、跨版本同步与迁移验收 |
 | [新增工具适配器](ADDING_A_HARNESS.md) | HarnessAdapter 接口、读取投影、身份和回归要求 |
 | [验证指南](VALIDATION.md) | 自动化检查、隔离演示、对账及升级验收 |
 | [第三方来源与许可](../third_party/UPSTREAM.md) | 上游提交、复用范围和素材授权 |

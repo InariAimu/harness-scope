@@ -19,7 +19,17 @@ pub(crate) fn install(conn: &Connection, old_version: i64) -> Result<()> {
             conn.execute_batch("ALTER TABLE usage_index ADD COLUMN model_usage TEXT;")?;
         }
     }
-    for (table, origin) in [("records", "local"), ("remote_records", "remote")] {
+    install_projections(conn, old_version, false)
+}
+pub(crate) fn install_v10(conn: &Connection) -> Result<()> {
+    install_projections(conn, 9, true)
+}
+fn install_projections(conn: &Connection, old_version: i64, archived: bool) -> Result<()> {
+    for (logical, origin, facts) in [
+        ("records", "local", "local_facts"),
+        ("remote_records", "remote", "mirror_facts"),
+    ] {
+        let table = if archived { facts } else { logical };
         let values = |p: &str, device: &str, id: &str| {
             format!("'{origin}',{device},{id},json_extract({p},'$.harness'),json_extract({p},'$.provider'),json_extract({p},'$.model'),json_extract({p},'$.occurredAt'),json_extract({p},'$.grain'),json_extract({p},'$.count'),json_extract({p},'$.tokens.input'),json_extract({p},'$.tokens.output'),json_extract({p},'$.tokens.cacheRead'),json_extract({p},'$.tokens.cacheWrite'),json_extract({p},'$.cost.amountUsd'),json_extract({p},'$.statusCode'),json_extract({p},'$.recordSource'),json_extract({p},'$.legacyDate'),json_extract({p},'$.legacyTimezone'),json_extract({p},'$.cost.conversion.unitsPerUsd') IS NOT NULL,json_extract({p},'$.cost.billingBasis'),json_extract({p},'$.sessionId'),json_extract({p},'$.cost.method'),json_extract({p},'$.deleted')")
         };
@@ -29,10 +39,30 @@ pub(crate) fn install(conn: &Connection, old_version: i64) -> Result<()> {
                 values(p, device, id)
             )
         };
-        let new = values("NEW.payload", "NEW.device_id", "NEW.id");
+        // Lists expose frozen component charges. Intern the shared price attributes.
+        let price =
+            |p: &str| format!("json_remove(json_extract({p},'$.cost'),'$.amountUsd','$.pricedAt')");
+        let extras = |p: &str| {
+            format!(",coalesce(json_extract({p},'$.tokens.cacheWrite1h'),0),coalesce(json_extract({p},'$.tokens.reasoning'),0),(SELECT id FROM list_prices WHERE payload={})",price(p))
+        };
+        let mut columns = COLUMNS.to_owned();
+        let mut new = values("NEW.payload", "NEW.device_id", "NEW.id");
+        let mut prep = String::new();
+        let mut guard = "";
+        if archived {
+            columns.push_str(",cache_write_1h,reasoning,list_price");
+            new.push_str(&extras("NEW.payload"));
+            prep = format!(
+                "INSERT INTO list_prices(payload) VALUES({}) ON CONFLICT(payload) DO NOTHING;",
+                price("NEW.payload")
+            );
+            guard = "WHEN NEW.payload IS NOT NULL";
+            conn.execute_batch(&format!("INSERT OR IGNORE INTO list_prices(payload) SELECT DISTINCT {} FROM {table};
+                UPDATE usage_index AS u SET (cache_write_1h,reasoning,list_price)=(SELECT {} FROM {table} f WHERE f.device_id=u.device_id AND f.id=u.id) WHERE origin='{origin}';",price("payload"),&extras("f.payload")[1..]))?;
+        }
         for (operation, remove) in [("INSERT", "".to_owned()), ("UPDATE", format!("DELETE FROM usage_index WHERE origin='{origin}' AND device_id=OLD.device_id AND id=OLD.id;"))] {
             if old_version < 8 { conn.execute_batch(&format!("DROP TRIGGER IF EXISTS usage_index_{table}_{operation};"))?; }
-            conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_index_{table}_{operation} AFTER {operation} ON {table} BEGIN {remove} INSERT OR REPLACE INTO usage_index({COLUMNS}) SELECT {new}; UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
+            conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_index_{table}_{operation} AFTER {operation} ON {table} {guard} BEGIN {remove} {prep} INSERT OR REPLACE INTO usage_index({columns}) SELECT {new}; UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
         }
         conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_index_{table}_DELETE AFTER DELETE ON {table} BEGIN DELETE FROM usage_index WHERE origin='{origin}' AND device_id=OLD.device_id AND id=OLD.id; UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
         if old_version < 8 {
@@ -45,8 +75,13 @@ pub(crate) fn install(conn: &Connection, old_version: i64) -> Result<()> {
     if old_version < 8 {
         conn.execute_batch("UPDATE usage_state SET version=version+1 WHERE id=1;")?;
     }
+    let timing_table = if archived {
+        "timing_rows"
+    } else {
+        "record_timings"
+    };
     for operation in ["INSERT", "UPDATE", "DELETE"] {
-        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_timing_{operation} AFTER {operation} ON record_timings BEGIN UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
+        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_timing_{operation} AFTER {operation} ON {timing_table} BEGIN UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
     }
     Ok(())
 }
@@ -79,12 +114,22 @@ impl Row {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Selection {
     pub sql: String,
     pub params: Vec<SqlValue>,
 }
 impl Selection {
     pub fn new(store: &Store, args: &Value, start: i64, end: i64) -> Result<Self> {
+        Self::for_range(store, args, start, end, false)
+    }
+    pub fn for_range(
+        store: &Store,
+        args: &Value,
+        start: i64,
+        end: i64,
+        count: bool,
+    ) -> Result<Self> {
         let own = store.device_id()?;
         let scope = args["scope"].as_str().unwrap_or("local");
         let mut selection = Self {
@@ -93,6 +138,18 @@ impl Selection {
         };
         if scope == "local" || scope == own {
             selection.sql.push_str(" AND u.origin='local'");
+        } else if count
+            && scope == "all"
+            && !store.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_index WHERE origin='remote' AND device_id=?)",
+                [&own],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            // Both origin ranges are covered by the short origin/time/grain index.
+            selection
+                .sql
+                .push_str(" AND u.origin IN ('local','remote')");
         } else {
             selection
                 .sql

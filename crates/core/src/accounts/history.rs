@@ -119,7 +119,7 @@ pub(super) fn record(
     let existing: Option<String> = store
         .conn
         .query_row(
-            "SELECT payload FROM provider_account_observations WHERE refresh_id=?",
+            "SELECT observation_text(payload) FROM provider_account_observations WHERE refresh_id=?",
             [refresh_id],
             |r| r.get(0),
         )
@@ -183,7 +183,7 @@ pub(super) fn decorate(store: &Store, row: &mut Value) -> Result<()> {
 pub(super) const MEMBERSHIP: &str = "(o.account_id=?1 OR EXISTS(SELECT 1 FROM subscription_observations s WHERE s.id=o.refresh_id AND s.subscription_id=?2))";
 pub(super) fn between(store: &Store, id: &str, start: i64, end: i64) -> Result<Vec<Value>> {
     let subscription = sharing::subscription_for(store, id)?;
-    let mut stmt = store.conn.prepare(&format!("SELECT seq,payload FROM provider_account_observations o WHERE {MEMBERSHIP} AND observed_at_ms>=?3 AND observed_at_ms<=?4 ORDER BY observed_at_ms,refresh_id"))?;
+    let mut stmt = store.conn.prepare(&format!("SELECT seq,observation_text(payload) FROM provider_account_observations o WHERE {MEMBERSHIP} AND observed_at_ms>=?3 AND observed_at_ms<=?4 ORDER BY observed_at_ms,refresh_id"))?;
     let rows = stmt
         .query_map(params![id, subscription, start, end], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -230,7 +230,7 @@ pub(super) fn query(store: &Store, args: Value) -> Result<Value> {
         i64::MAX
     };
     let mut statement = store.conn.prepare_cached(&format!(
-        "SELECT seq,payload FROM provider_account_observations o WHERE {MEMBERSHIP} AND observed_at_ms>=?3 AND observed_at_ms<?4 AND (observed_at_ms,seq)<(?5,?6) ORDER BY observed_at_ms DESC,seq DESC LIMIT ?7"
+        "SELECT seq,observation_text(payload) FROM provider_account_observations o WHERE {MEMBERSHIP} AND observed_at_ms>=?3 AND observed_at_ms<?4 AND (observed_at_ms,seq)<(?5,?6) ORDER BY observed_at_ms DESC,seq DESC LIMIT ?7"
     ))?;
     let rows = statement
         .query_map(
