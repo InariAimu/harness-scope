@@ -3,7 +3,8 @@
 两个只读适配器分别注册为 `gemini` 和 `antigravity`。已有安装首次打开新版时添加默认来源；之后删除或禁用来源不会自动恢复。同步服务器不添加本机来源。
 
 - Gemini CLI：`~/.gemini/tmp/**/session-*.json` 和 `session-*.jsonl`，默认会话通常位于 `<project>/chats/`。同名 JSONL 优先于旧 JSON。可指定单个会话文件或目录。
-- Antigravity：`~/.gemini/antigravity/conversations/*.db`，当前验证格式为 Antigravity 44.9.1。只读 SQLite 事务包含 WAL；`conversation_summaries.db` 只用于补充标题。旧版 `.pb` 会话不解密、不猜测字段，需要先由 Antigravity 迁移。
+- Antigravity IDE 使用 `~/.gemini/antigravity/conversations/*.db`，Antigravity CLI（`agy`）使用 `~/.gemini/antigravity-cli/conversations/*.db`。两个来源均归入 `antigravity`，可在「应用」页分别控制。已有安装升级时会识别手动配置的同路径来源，新增来源仅在目录存在时启用。
+- 两个来源均以只读 SQLite 事务读取已提交的 WAL 数据，各自的 `conversation_summaries.db` 提供标题。已验证 Antigravity 44.9.1 原生数据库及 `agy` 原生数据库。旧版 `.pb` 会话需要先由 Antigravity 迁移。
 
 ## 用量口径
 

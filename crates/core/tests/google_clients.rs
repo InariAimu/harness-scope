@@ -483,8 +483,11 @@ fn existing_installs_add_sources_once_and_server_does_not_initialize_them() {
     {
         let s = engine.lock().unwrap();
         let mut c = s.config().unwrap();
-        for harness in ["gemini", "antigravity"] {
-            assert_eq!(c.sources.iter().filter(|s| s.harness == harness).count(), 1);
+        for (harness, count) in [("gemini", 1), ("antigravity", 2)] {
+            assert_eq!(
+                c.sources.iter().filter(|s| s.harness == harness).count(),
+                count
+            );
         }
         c.sources
             .retain(|s| !matches!(s.harness.as_str(), "gemini" | "antigravity"));
@@ -502,6 +505,168 @@ fn existing_installs_add_sources_once_and_server_does_not_initialize_them() {
         .any(|s| matches!(s.harness.as_str(), "gemini" | "antigravity")));
     let server = Engine::open_sync_server(&dir.path().join("server.db")).unwrap();
     assert!(server.lock().unwrap().config().unwrap().sources.is_empty());
+}
+
+#[test]
+fn desktop_adds_the_cli_once_and_preserves_manual_source_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scope.db");
+    let roots = Antigravity.descriptor().default_roots;
+    let (ide, cli) = (&roots[0], &roots[1]);
+    let e = Engine::open(&path).unwrap();
+    {
+        let s = e.lock().unwrap();
+        let mut c = s.config().unwrap();
+        for (id, root) in [("antigravity-0", ide), ("antigravity-cli", cli)] {
+            let source = c.sources.iter().find(|src| src.id == id).unwrap();
+            assert_eq!(
+                (&source.root, source.enabled),
+                (root, Path::new(root).is_dir())
+            );
+        }
+        // Model v8: the IDE was initialized and an unrelated source owns the preferred CLI id.
+        c.sources.retain(|src| src.id != "antigravity-cli");
+        c.sources.push(Source {
+            id: "antigravity-cli".into(),
+            harness: "codex".into(),
+            root: "custom".into(),
+            enabled: false,
+        });
+        s.set_meta("config", &c).unwrap();
+        s.conn
+            .execute(
+                "DELETE FROM meta WHERE key='antigravity_cli_source_initialized'",
+                [],
+            )
+            .unwrap();
+    }
+    drop(e);
+    let server = Engine::open_sync_server(&path).unwrap();
+    assert!(server
+        .lock()
+        .unwrap()
+        .meta::<bool>("antigravity_cli_source_initialized")
+        .unwrap()
+        .is_none());
+    assert!(!server
+        .lock()
+        .unwrap()
+        .config()
+        .unwrap()
+        .sources
+        .iter()
+        .any(|s| &s.root == cli));
+    drop(server);
+    let e = Engine::open(&path).unwrap();
+    {
+        let s = e.lock().unwrap();
+        let mut c = s.config().unwrap();
+        let added = c.sources.iter_mut().find(|s| &s.root == cli).unwrap();
+        assert_ne!(added.id, "antigravity-cli");
+        added.id = "manual".into();
+        added.root = Path::new(cli).join(".").to_string_lossy().into_owned();
+        added.enabled = false;
+        s.set_meta("config", &c).unwrap();
+        s.conn
+            .execute(
+                "DELETE FROM meta WHERE key='antigravity_cli_source_initialized'",
+                [],
+            )
+            .unwrap();
+    }
+    drop(e);
+    for _ in 0..2 {
+        let e = Engine::open(&path).unwrap();
+        let s = e.lock().unwrap();
+        let c = s.config().unwrap();
+        assert_eq!(
+            c.sources
+                .iter()
+                .filter(|s| s.harness == "antigravity")
+                .count(),
+            2
+        );
+        assert!(!c.sources.iter().find(|s| s.id == "manual").unwrap().enabled);
+    }
+    {
+        let e = Engine::open(&path).unwrap();
+        configure(&e, vec![]);
+    }
+    let e = Engine::open(&path).unwrap();
+    assert!(e.lock().unwrap().config().unwrap().sources.is_empty());
+}
+
+#[test]
+fn ide_and_cli_use_separate_summary_databases_and_import_wal_generations_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(&dir.path().join("scope.db")).unwrap();
+    let mut sources = Vec::new();
+    let mut writers = Vec::new();
+    for session in ["ide", "cli"] {
+        let parent = dir.path().join(session);
+        let root = parent.join("conversations");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = native_db(&root.join("session.db"), session);
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        db.execute(
+            "INSERT INTO gen_metadata(idx,data) VALUES(1,?1)",
+            [generation("gemini-4-neon", "wal-request")],
+        )
+        .unwrap();
+        writers.push(db);
+        let summary = Connection::open(if session == "cli" {
+            root.join("conversation_summaries.db")
+        } else {
+            parent.join("conversation_summaries.db")
+        })
+        .unwrap();
+        summary
+            .execute_batch(
+                "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT)",
+            )
+            .unwrap();
+        summary
+            .execute(
+                "INSERT INTO conversation_summaries VALUES(?1,?1)",
+                [session],
+            )
+            .unwrap();
+        sources.push(if session == "cli" { parent } else { root });
+    }
+    configure(
+        &e,
+        sources
+            .iter()
+            .map(|root| ("antigravity", root.as_path()))
+            .collect(),
+    );
+    let first = e.scan(false).unwrap();
+    assert!(first.errors.is_empty());
+    assert_eq!((first.deferred_files, first.imported), (0, 4));
+    for force in [false, true] {
+        let repeat = e.scan(force).unwrap();
+        assert_eq!(
+            (repeat.imported, repeat.updated, repeat.deferred_files),
+            (0, 0, 0)
+        );
+        assert!(repeat.errors.is_empty());
+    }
+    let sessions = e.sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    for s in &sessions {
+        assert_eq!(s.title.as_deref(), Some(s.session_id.as_str()));
+    }
+    let s = e.lock().unwrap();
+    assert_eq!(s.timings().unwrap().len(), 4);
+    assert_eq!(
+        s.records("local")
+            .unwrap()
+            .iter()
+            .map(|r| r.tokens.total())
+            .sum::<u64>(),
+        2120
+    );
 }
 
 #[test]

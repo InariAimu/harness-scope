@@ -17,6 +17,76 @@ use std::{
     time::Duration,
 };
 
+fn same_source_directory(a: &Path, b: &Path) -> bool {
+    let normalize = |p: &Path| {
+        let path = crate::harness::antigravity::conversations_dir(p);
+        path.canonicalize().unwrap_or_else(|_| {
+            // Defaults may not exist yet. Normalize . and .. without requiring the directory.
+            let absolute = std::path::absolute(&path).unwrap_or(path);
+            let mut result = PathBuf::new();
+            for component in absolute.components() {
+                if component == std::path::Component::ParentDir {
+                    result.pop();
+                } else {
+                    result.push(component);
+                }
+            }
+            result
+        })
+    };
+    let (a, b) = (normalize(a), normalize(b));
+    a == b
+        || (cfg!(windows)
+            && a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()))
+}
+
+fn initialize_google_sources(store: &Store, registry: &Registry) -> Result<()> {
+    store.transaction(|| {
+        let mut sources = store.config()?.sources;
+        for harness in ["gemini", "antigravity"] {
+            let descriptor = registry.get(harness)?.descriptor();
+            for (i, root) in descriptor.default_roots.iter().enumerate() {
+                let cli = harness == "antigravity" && i == 1;
+                let (key, mut id) = if cli {
+                    (
+                        "antigravity_cli_source_initialized".into(),
+                        "antigravity-cli".into(),
+                    )
+                } else {
+                    (format!("{harness}_source_initialized"), format!("{harness}-{i}"))
+                };
+                if store.meta::<bool>(&key)?.unwrap_or(false) {
+                    continue;
+                }
+                let already_configured = sources.iter().any(|s| {
+                    s.harness == harness
+                        && (!cli || same_source_directory(Path::new(&s.root), Path::new(root)))
+                });
+                if !already_configured {
+                    if sources.iter().any(|s| s.id == id) {
+                        id = format!("{id}-{}", uuid::Uuid::new_v4());
+                    }
+                    let source = Source {
+                        id,
+                        harness: harness.into(),
+                        root: root.clone(),
+                        enabled: Path::new(root).is_dir(),
+                    };
+                    // Append a single source without reserializing unrelated configuration.
+                    store.conn.execute(
+                        "UPDATE meta SET value=json_insert(value,'$.sources[#]',json(?)) WHERE key='config'",
+                        [serde_json::to_string(&source)?],
+                    )?;
+                    sources.push(source);
+                }
+                store.set_meta(&key, &true)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn validated_device_name(value: &str) -> Result<String> {
     let name = value.trim();
     anyhow::ensure!(!name.is_empty(), "Device name cannot be empty");
@@ -48,13 +118,37 @@ impl Engine {
     pub fn open_sync_server(path: &Path) -> Result<Self> {
         Self::open_with_sources(path, false)
     }
-    fn open_with_sources(path: &Path, initialize_sources: bool) -> Result<Self> {
+    /// Offline service maintenance shares the upgrade's single VACUUM window.
+    pub fn compact_database(path: &Path, initialize_sources: bool) -> Result<()> {
+        let (store, _) = Self::prepare_store(path, initialize_sources)?;
+        crate::schema_v9::compact(&store, initialize_sources, true)?;
+        let busy: bool = store
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        anyhow::ensure!(!busy, "Database is busy during WAL checkpoint");
+        Ok(())
+    }
+    fn prepare_store(path: &Path, initialize_sources: bool) -> Result<(Store, Registry)> {
         let store = Store::open(path)?;
         let registry = Registry::default();
         if initialize_sources {
+            store
+                .conn
+                .pragma_update(None, "journal_size_limit", 16 * 1024 * 1024)?;
+            crate::scan_cache::prepare_contexts(&store)?;
             let mut config = store.config()?;
-            if config.sources.is_empty() {
+            if config.sources.is_empty()
+                && !store
+                    .meta::<bool>("cherry_source_initialized")?
+                    .unwrap_or(false)
+                && !store
+                    .meta::<bool>("antigravity_source_initialized")?
+                    .unwrap_or(false)
+            {
                 for descriptor in registry.descriptors() {
+                    if matches!(descriptor.id, "gemini" | "antigravity") {
+                        continue;
+                    }
                     for (i, root) in descriptor.default_roots.iter().enumerate() {
                         config.sources.push(Source {
                             id: format!("{}-{i}", descriptor.id),
@@ -133,30 +227,13 @@ impl Engine {
                 }
                 store.set_meta("gpt_img_studio_source_initialized", &true)?;
             }
-            for harness in ["gemini", "antigravity"] {
-                let key = format!("{harness}_source_initialized");
-                if !store.meta::<bool>(&key)?.unwrap_or(false) {
-                    if !config.sources.iter().any(|s| s.harness == harness) {
-                        for (i, root) in registry
-                            .get(harness)?
-                            .descriptor()
-                            .default_roots
-                            .iter()
-                            .enumerate()
-                        {
-                            config.sources.push(Source {
-                                id: format!("{harness}-{i}"),
-                                harness: harness.into(),
-                                root: root.clone(),
-                                enabled: Path::new(root).exists(),
-                            });
-                        }
-                        store.set_meta("config", &config)?;
-                    }
-                    store.set_meta(&key, &true)?;
-                }
-            }
+            initialize_google_sources(&store, &registry)?;
         }
+        Ok((store, registry))
+    }
+    fn open_with_sources(path: &Path, initialize_sources: bool) -> Result<Self> {
+        let (store, registry) = Self::prepare_store(path, initialize_sources)?;
+        crate::schema_v9::compact(&store, initialize_sources, false)?;
         Ok(Self {
             account_vault: crate::account_credentials::Vault::new(path),
             account_polling: Default::default(),
@@ -958,12 +1035,12 @@ impl Engine {
             drop(s);
             if let Some(parent) = parent.filter(|_| parent_fingerprint.is_some()) {
                 if let Entry::Vacant(entry) = index.entry(parent) {
-                    let payload: String = self.lock()?.conn.query_row(
+                    let payload: crate::cache_payload::Payload = self.lock()?.conn.query_row(
                         "SELECT payload FROM usage_contexts WHERE id=?",
                         [entry.key()],
                         |r| r.get(0),
                     )?;
-                    entry.insert(serde_json::from_str(&payload)?);
+                    entry.insert(serde_json::from_str(&payload.0)?);
                 }
             }
             let lines = if let Some(lines) = lines {

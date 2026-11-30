@@ -15,6 +15,15 @@ use wire::Message;
 
 pub struct Antigravity;
 
+pub(crate) fn conversations_dir(root: &Path) -> PathBuf {
+    let nested = root.join("conversations");
+    if nested.is_dir() {
+        nested
+    } else {
+        root.to_owned()
+    }
+}
+
 // Native protobuf Duration. An absent message is unknown; a present empty
 // message is a reported zero. Negative, overflowing and noncanonical values
 // must not become a plausible first-token boundary.
@@ -259,11 +268,19 @@ impl HarnessAdapter for Antigravity {
             id: "antigravity",
             name: "Antigravity",
             parser_version: "antigravity-sqlite-v2-timing",
-            default_roots: vec![dirs::home_dir()
-                .unwrap_or_default()
-                .join(".gemini/antigravity/conversations")
-                .to_string_lossy()
-                .into()],
+            default_roots: [
+                ".gemini/antigravity/conversations",
+                ".gemini/antigravity-cli/conversations",
+            ]
+            .into_iter()
+            .map(|root| {
+                dirs::home_dir()
+                    .unwrap_or_default()
+                    .join(root)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect(),
             usage: true,
             transcript: true,
             delete: false,
@@ -282,11 +299,7 @@ impl HarnessAdapter for Antigravity {
             ensure!(root.extension().is_some_and(|e|e == "db") && root.file_name().is_none_or(|n|n != "conversation_summaries.db"), "Only native Antigravity conversation .db files are supported; legacy .pb files require migration");
             return Ok(vec![root.into()]);
         }
-        let root = if root.join("conversations").is_dir() {
-            root.join("conversations")
-        } else {
-            root.into()
-        };
+        let root = conversations_dir(root);
         let mut paths = Vec::new();
         let mut legacy = false;
         for entry in std::fs::read_dir(root)? {
@@ -318,16 +331,16 @@ impl HarnessAdapter for Antigravity {
     }
     fn enrich_metadata(&self, root: &Path, sessions: &mut [Session]) {
         let folder = if root.is_file() {
-            root.parent().unwrap_or(root)
+            root.parent().unwrap_or(root).to_owned()
         } else {
-            root
+            conversations_dir(root)
         };
         let summary = if folder.join("conversation_summaries.db").is_file() {
             folder.join("conversation_summaries.db")
         } else {
             folder
                 .parent()
-                .unwrap_or(folder)
+                .unwrap_or(&folder)
                 .join("conversation_summaries.db")
         };
         let Ok(db) = open(&summary) else {

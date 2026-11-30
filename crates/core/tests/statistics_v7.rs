@@ -113,7 +113,7 @@ fn v6_upgrade_preserves_payloads_quotes_cursors_then_deduplicates_with_sync_tomb
     let e = Engine::open(&p.join("scope.db")).unwrap();
     {
         let s = e.lock().unwrap();
-        assert_eq!(s.schema_version().unwrap(), 8);
+        assert_eq!(s.schema_version().unwrap(), 9);
         assert_eq!(s.local_records().unwrap(), before);
         assert_eq!(s.meta::<u64>("remote_cursor").unwrap(), Some(42));
         assert_eq!(
@@ -422,7 +422,7 @@ fn failed_v6_migration_rolls_back_schema_and_is_retryable() {
     )
     .unwrap();
     let s = Store::open(&p).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 8);
+    assert_eq!(s.schema_version().unwrap(), 9);
     assert_eq!(
         s.conn
             .query_row("SELECT COUNT(*) FROM record_sources", [], |r| r

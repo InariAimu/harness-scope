@@ -41,6 +41,7 @@ Windows 桌面版在「通用 → 启动与关闭」提供：
 | DeepSeek Harness | `DSH_HOME/sessions` 或 `~/.dsh/sessions` | 支持主目录、sessions 目录、单个会话目录或日志；见 [DSH 说明](DSH.md) |
 | Cherry Studio | Windows 下 `%APPDATA%/CherryStudio/Data/cherrystudio.sqlite` | 只读普通聊天和 Agent 会话；仅采集可完整拆分的逐次调用，未知旧汇总不计入；见 [Cherry 说明](CHERRY.md) |
 | LM Studio | `~/.lmstudio/conversations` | 只读本机桌面会话及全部生成版本；费用未计价，不包含服务器 API 请求；见 [LM Studio 说明](LMSTUDIO.md) |
+| Antigravity IDE 与 CLI（`agy`） | `~/.gemini/antigravity/conversations`、`~/.gemini/antigravity-cli/conversations` | 两个目录可分别启用，请求与计时汇总到 Antigravity，会话标题从各自的摘要库读取。见 [Google 客户端说明](GOOGLE_CLIENTS.md) |
 | GitHub Copilot | 手动配置 VS Code User 根目录 | 需先建立历史会话清单；使用[兼容导入工具](COPILOT_IMPORT_DESIGN.md#选择历史范围和执行导入) |
 
 OpenCode 的早期 JSON 存储、分叉继承正文和 SQLite 附件图片没有完整适配。DSH 只支持已实现的 v0／v4 格式。未知版本、损坏或未完成的记录会诊断并重试，不把缺少数据解释为零用量。
@@ -121,6 +122,10 @@ Antigravity 默认使用官方应用图标。Gemini CLI 默认使用 Google 像�
 ## 数据与备份
 
 Windows 桌面数据库默认位于 `%APPDATA%/dev.inariaimu.harness-scope/harness-scope.db`，与 CC Switch 独立。数据库包含设备身份、统计、设置和同步状态；通过 SQLite Backup API 生成一致性备份，或在应用完全停止后备份数据库及必要的 WAL 状态。
+
+桌面版打开已有数据库时会核对旧版会话时间线，补回缺失的父会话基线，回收新版已完整保留的部分。两份内容有分歧时会保留双方，完成核对后会跳过重复解析。
+
+schema v9 在同一事务中把两张本机扫描缓存表逐行压缩为 Zstandard，校验解压后的字节，并将来源关联改为共用路径字典。历史用量、冻结费用与同步载荷继续使用原 JSON，同步协议仍为 v4。升级后的第一次独占整理将数据库页调整为 16 KiB，需要临时磁盘空间。空间不足或数据库被占用时，会保留整理标记并在下次打开时重试。桌面写连接将 WAL 保留上限设为 16 MiB，完成检查点并重置后生效，大事务进行中可以临时超过此值。
 
 供应商 Key 单独存放在数据库旁的 `.provider-keys` 目录。Windows 使用当前用户 DPAPI，Unix 使用目录／文件权限保护；仅备份数据库不包含这些 Key，换 Windows 用户或设备后需重新填写。Codex 登录仍由 Codex 自己管理。
 

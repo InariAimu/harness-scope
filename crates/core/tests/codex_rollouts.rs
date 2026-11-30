@@ -445,7 +445,7 @@ fn legacy_fork_read_cache_is_refreshed_before_boundary_validation() {
     {
         let s = e.lock().unwrap();
         let path = child.to_string_lossy();
-        let payload: String = s
+        let payload: Vec<u8> = s
             .conn
             .query_row(
                 "SELECT payload FROM codex_source_cache WHERE path=?1",
@@ -453,7 +453,8 @@ fn legacy_fork_read_cache_is_refreshed_before_boundary_validation() {
                 |r| r.get(0),
             )
             .unwrap();
-        let mut cache: Value = serde_json::from_str(&payload).unwrap();
+        let mut cache: Value =
+            serde_json::from_slice(&zstd::stream::decode_all(payload.as_slice()).unwrap()).unwrap();
         cache.as_object_mut().unwrap().remove("projection_version");
         let meta = cache["context"]
             .as_array_mut()
@@ -483,7 +484,7 @@ fn legacy_fork_read_cache_is_refreshed_before_boundary_validation() {
     assert_eq!((report.imported, report.updated), (0, 0));
     assert_eq!(e.lock().unwrap().records("local").unwrap(), before);
     let s = e.lock().unwrap();
-    let payload: String = s
+    let payload: Vec<u8> = s
         .conn
         .query_row(
             "SELECT payload FROM codex_source_cache WHERE path=?1",
@@ -491,7 +492,8 @@ fn legacy_fork_read_cache_is_refreshed_before_boundary_validation() {
             |r| r.get(0),
         )
         .unwrap();
-    let cache: Value = serde_json::from_str(&payload).unwrap();
+    let cache: Value =
+        serde_json::from_slice(&zstd::stream::decode_all(payload.as_slice()).unwrap()).unwrap();
     assert_eq!(cache["projection_version"], 1);
     assert!(cache["context"]
         .as_array()
@@ -787,7 +789,7 @@ fn historical_collision_repair_preserves_ids_costs_and_syncs_revisions_without_d
         .unwrap();
     drop(e);
     let e = Engine::open(&dir.path().join("scope.db")).unwrap();
-    assert_eq!(e.lock().unwrap().schema_version().unwrap(), 8);
+    assert_eq!(e.lock().unwrap().schema_version().unwrap(), 9);
     let r = scan(&e, false);
     assert_eq!(r.imported, 1);
     assert_eq!(r.updated, 3);

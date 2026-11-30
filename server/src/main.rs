@@ -20,19 +20,16 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if args.compact {
+        Engine::compact_database(&args.db, args.local)?;
+        println!("Database migration and compaction complete");
+        return Ok(());
+    }
     let engine = Arc::new(if args.local {
         Engine::open(&args.db)?
     } else {
         Engine::open_sync_server(&args.db)?
     });
-    if args.compact {
-        engine
-            .lock()?
-            .conn
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-        println!("Database migration and compaction complete");
-        return Ok(());
-    }
     let router = if args.local {
         let address: std::net::SocketAddr = args.bind.parse()?;
         anyhow::ensure!(

@@ -132,7 +132,7 @@ pub(crate) fn scan(
         report.files_scanned += 1;
         let key = path.to_string_lossy().to_string();
         let stamp = Stamp::read(&path).ok();
-        let cached: Option<String> = engine
+        let cached: Option<crate::cache_payload::Payload> = engine
             .lock()?
             .conn
             .query_row(
@@ -142,7 +142,7 @@ pub(crate) fn scan(
             )
             .optional()?;
         if let Some(cache) = cached
-            .and_then(|v| serde_json::from_str::<Cache>(&v).ok())
+            .and_then(|v| serde_json::from_str::<Cache>(&v.0).ok())
             .filter(|c| c.version == codex::VERSION)
         {
             caches.insert(key.clone(), cache);
@@ -177,7 +177,7 @@ pub(crate) fn scan(
                         fingerprint: fingerprint.clone(),
                         context: context.clone(),
                     };
-                    engine.lock()?.conn.execute("INSERT INTO codex_source_cache(path,payload) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET payload=excluded.payload",params![key,serde_json::to_string(&cache)?])?;
+                    engine.lock()?.conn.execute("INSERT INTO codex_source_cache(path,payload) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET payload=excluded.payload",params![key,crate::cache_payload::compress(&serde_json::to_vec(&cache)?)?])?;
                     caches.insert(key, cache);
                 } else {
                     if let Some(id) = codex::identity(&path, &context).ok().or_else(|| {
@@ -241,8 +241,9 @@ pub(crate) fn scan(
             if !may_match_dependencies(Path::new(&path), &needed) {
                 continue;
             }
-            let payload: String = payload_query.query_row([&path], |r| r.get(0))?;
-            let Some(cache) = serde_json::from_str::<Cache>(&payload)
+            let payload: crate::cache_payload::Payload =
+                payload_query.query_row([&path], |r| r.get(0))?;
+            let Some(cache) = serde_json::from_str::<Cache>(&payload.0)
                 .ok()
                 .filter(|c| c.version == codex::VERSION)
             else {
@@ -286,10 +287,10 @@ pub(crate) fn scan(
         for id in needed.iter().map(|id| format!("codex:{id}")) {
             if let std::collections::hash_map::Entry::Vacant(e) = index.entry(id) {
                 if let Some(payload) = stmt
-                    .query_row([e.key()], |r| r.get::<_, String>(0))
+                    .query_row([e.key()], |r| r.get::<_, crate::cache_payload::Payload>(0))
                     .optional()?
                 {
-                    e.insert(serde_json::from_str(&payload)?);
+                    e.insert(serde_json::from_str(&payload.0)?);
                 }
             }
         }
@@ -568,8 +569,8 @@ fn apply(engine: &Engine, session: &str, work: &[Work]) -> Result<(u64, u64, u64
                 params![event_id, record_id],
             )?;
             for path in paths {
-                s.conn.execute("INSERT OR IGNORE INTO codex_event_sources(event_id,source_path) VALUES(?1,?2)",
-                    params![event_id, path])?;
+                s.conn.execute("INSERT OR IGNORE INTO codex_event_sources(event_id,path_id) VALUES(?1,?2)",
+                    params![event_id, s.source_path_id(path.as_str())?])?;
             }
         }
         // v5 facts from completely rebuilt sources that have no v6 counterpart

@@ -31,19 +31,27 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(
-            version <= 8,
-            "Database schema is newer than this application"
-        );
-        conn.execute_batch("BEGIN IMMEDIATE")?;
+        conn.pragma_update(None, "page_size", crate::schema_v9::PAGE_SIZE)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?;
         let migration = (|| -> Result<()> {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            anyhow::ensure!(
+                version <= 9,
+                "Database schema is newer than this application"
+            );
+            let existing: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table') OR (SELECT page_size FROM pragma_page_size)<>?1",
+                [crate::schema_v9::PAGE_SIZE],
+                |r| r.get(0),
+            )?;
             conn.execute_batch(include_str!("schema.sql"))?;
+            if version < 9 {
+                crate::schema_v9::migrate(&conn, existing)?;
+            }
             crate::query_store::install(&conn, version)?;
             crate::upgrade::install(&conn, version)?;
             crate::schema_v7::migrate(&conn, version)?;
-            conn.execute_batch("PRAGMA user_version=8;")?;
+            conn.execute_batch("PRAGMA user_version=9;")?;
             Ok(())
         })();
         if let Err(error) = migration {
@@ -105,6 +113,17 @@ impl Store {
         p.map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
     }
+    pub(crate) fn source_path_id(&self, path: &str) -> Result<i64> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO source_paths(path) VALUES(?) ON CONFLICT(path) DO NOTHING",
+            )?
+            .execute([path])?;
+        Ok(self
+            .conn
+            .prepare_cached("SELECT id FROM source_paths WHERE path=?")?
+            .query_row([path], |r| r.get(0))?)
+    }
     /// Call under a transaction when coordinating multiple facts and scan state.
     pub fn upsert(&self, mut record: UsageRecord, source_path: &str) -> Result<bool> {
         if record.deleted {
@@ -113,7 +132,7 @@ impl Store {
                 params![record.device_id, record.id],
             )?;
         } else if record.record_source == "session" {
-            self.conn.execute("INSERT OR IGNORE INTO record_sources(device_id,record_id,source_path) VALUES(?1,?2,?3)", params![record.device_id,record.id,source_path])?;
+            self.conn.execute("INSERT OR IGNORE INTO record_sources(device_id,record_id,path_id) VALUES(?1,?2,?3)", params![record.device_id,record.id,self.source_path_id(source_path)?])?;
         }
         if let Some(old) = self.record(&record.id)? {
             record.revision = old.revision;
@@ -140,12 +159,12 @@ impl Store {
         let device = self.device_id()?;
         let ids = self
             .conn
-            .prepare("SELECT record_id FROM record_sources WHERE device_id=?1 AND source_path=?2")?
+            .prepare("SELECT record_id FROM record_sources WHERE device_id=?1 AND path_id=(SELECT id FROM source_paths WHERE path=?2)")?
             .query_map(params![device, path], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         for id in ids.into_iter().filter(|id| !active.contains(id)) {
             self.conn.execute(
-                "DELETE FROM record_sources WHERE device_id=?1 AND record_id=?2 AND source_path=?3",
+                "DELETE FROM record_sources WHERE device_id=?1 AND record_id=?2 AND path_id=(SELECT id FROM source_paths WHERE path=?3)",
                 params![device, id, path],
             )?;
             self.conn.execute(

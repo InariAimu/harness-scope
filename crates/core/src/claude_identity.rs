@@ -21,7 +21,7 @@ pub(crate) fn bind(store: &Store, parsed: &mut ParsedUsage, path: &str) -> Resul
     } else {
         // Only a matching observed v6 fact can supply an old identity/quote.
         // A reused gateway message ID must not donate one request's quote to another.
-        let payloads = store.conn.prepare("SELECT r.payload FROM records r JOIN record_sources s ON s.device_id=r.device_id AND s.record_id=r.id WHERE s.source_path=?1 AND json_extract(r.payload,'$.harness')='claude' AND json_extract(r.payload,'$.deleted')=0 AND NOT EXISTS(SELECT 1 FROM claude_event_bindings b WHERE b.record_id=r.id) ORDER BY r.id")?
+        let payloads = store.conn.prepare("SELECT r.payload FROM records r JOIN record_sources s ON s.device_id=r.device_id AND s.record_id=r.id WHERE s.path_id=(SELECT id FROM source_paths WHERE path=?1) AND json_extract(r.payload,'$.harness')='claude' AND json_extract(r.payload,'$.deleted')=0 AND NOT EXISTS(SELECT 1 FROM claude_event_bindings b WHERE b.record_id=r.id) ORDER BY r.id")?
             .query_map([path], |r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
         let candidates = payloads
             .into_iter()

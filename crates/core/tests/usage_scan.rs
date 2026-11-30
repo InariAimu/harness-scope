@@ -286,14 +286,262 @@ fn upgrade_retains_legacy_baselines_after_parent_transcript_deletion() {
         .unwrap()
         .unwrap();
     assert_eq!(record.tokens.total(), 15);
-    // Subsequent scans no longer parse or rewrite the large legacy metadata blob.
-    e.lock()
+    assert!(e
+        .lock()
         .unwrap()
-        .conn
-        .execute(
-            "UPDATE meta SET value='invalid legacy JSON' WHERE key='usage_timelines'",
-            [],
-        )
-        .unwrap();
+        .meta::<Value>("usage_timelines")
+        .unwrap()
+        .is_none());
     assert_eq!(e.scan(false).unwrap().skipped, 1);
+}
+
+#[test]
+fn desktop_upgrade_reclaims_only_covered_timelines_and_limits_the_writer_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("scope.db");
+    let legacy = json!({"same":[1],"extended":[2],"conflict":[3],"missing":[4]});
+    {
+        let engine = Engine::open_sync_server(&path).unwrap();
+        let s = engine.lock().unwrap();
+        s.set_meta("usage_timelines", &legacy).unwrap();
+        s.set_meta("usage_contexts_migrated", &true).unwrap();
+        for (id, payload) in [("same", "[1]"), ("extended", "[2,5]"), ("conflict", "[6]")] {
+            s.conn
+                .execute(
+                    "INSERT INTO usage_contexts VALUES(?1,'existing',?2)",
+                    [id, payload],
+                )
+                .unwrap();
+        }
+    }
+    {
+        let server = Engine::open_sync_server(&path).unwrap();
+        assert_eq!(
+            server.lock().unwrap().meta("usage_timelines").unwrap(),
+            Some(legacy)
+        );
+    }
+    for _ in 0..2 {
+        let engine = Engine::open(&path).unwrap();
+        let s = engine.lock().unwrap();
+        assert_eq!(
+            s.meta("usage_timelines").unwrap(),
+            Some(json!({"conflict":[3]}))
+        );
+        let values: Vec<(String, String)> = s
+            .conn
+            .prepare("SELECT id,payload FROM usage_contexts ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    match r.get_ref(1)? {
+                        rusqlite::types::ValueRef::Blob(frame) => {
+                            String::from_utf8(zstd::stream::decode_all(frame).unwrap()).unwrap()
+                        }
+                        _ => r.get(1)?,
+                    },
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            values,
+            [
+                ("conflict", "[6]"),
+                ("extended", "[2,5]"),
+                ("missing", "[4]"),
+                ("same", "[1]")
+            ]
+            .map(|(id, p)| (id.into(), p.into()))
+        );
+        assert_eq!(
+            s.conn
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            16 * 1024 * 1024
+        );
+    }
+}
+
+#[test]
+fn legacy_reconciliation_rolls_back_partial_import_and_retries_on_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("scope.db");
+    let legacy = json!({"a":[1], "b":[2]});
+    {
+        let e = Engine::open(&path).unwrap();
+        let s = e.lock().unwrap();
+        s.set_meta("usage_timelines", &legacy).unwrap();
+        s.conn.execute_batch("CREATE TRIGGER fail_legacy BEFORE DELETE ON meta WHEN OLD.key='usage_timelines' BEGIN SELECT RAISE(ABORT,'failed'); END;").unwrap();
+    }
+    {
+        let e = Engine::open(&path).unwrap();
+        let s = e.lock().unwrap();
+        assert_eq!(s.meta("usage_timelines").unwrap(), Some(legacy));
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM usage_contexts", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(s.meta::<bool>("usage_contexts_migrated").unwrap().is_none());
+        s.conn.execute_batch("DROP TRIGGER fail_legacy").unwrap();
+    }
+    let e = Engine::open(&path).unwrap();
+    let s = e.lock().unwrap();
+    assert!(s.meta::<Value>("usage_timelines").unwrap().is_none());
+    assert_eq!(s.meta("usage_contexts_migrated").unwrap(), Some(true));
+    assert_eq!(
+        s.conn
+            .query_row("SELECT count(*) FROM usage_contexts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn v8_upgrade_rolls_back_then_retries_compaction_after_reader_closes() {
+    use rusqlite::Connection;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v8.db");
+    let legacy = Connection::open(&path).unwrap();
+    legacy
+        .execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=WAL;")
+        .unwrap();
+    legacy
+        .execute_batch(include_str!("../src/schema.sql"))
+        .unwrap();
+    legacy.execute_batch("ALTER TABLE usage_index ADD COLUMN request_metadata TEXT;
+        ALTER TABLE usage_index ADD COLUMN model_usage TEXT;
+        CREATE TABLE record_sources(device_id TEXT NOT NULL,record_id TEXT NOT NULL,source_path TEXT NOT NULL,PRIMARY KEY(device_id,record_id,source_path));
+        CREATE INDEX record_sources_path ON record_sources(source_path);
+        CREATE TABLE codex_event_sources(event_id TEXT NOT NULL,source_path TEXT NOT NULL,PRIMARY KEY(event_id,source_path));
+        INSERT INTO record_sources VALUES('d','r','a'),('d','r','b');
+        INSERT INTO codex_event_sources VALUES('e','a'),('f','a');
+        INSERT INTO usage_contexts VALUES('ctx','original','[ 1 ]');
+        INSERT INTO codex_source_cache VALUES('a','{ }');
+        PRAGMA user_version=8;
+        CREATE TRIGGER fail_migration BEFORE UPDATE ON usage_contexts BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
+    assert!(Engine::open(&path).is_err());
+    assert_eq!(
+        legacy
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        legacy
+            .query_row(
+                "SELECT source_path FROM record_sources ORDER BY source_path LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "a"
+    );
+    assert_eq!(
+        legacy
+            .query_row("SELECT payload FROM codex_source_cache", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "{ }"
+    );
+    legacy
+        .execute_batch("DROP TRIGGER fail_migration; BEGIN; SELECT * FROM usage_contexts;")
+        .unwrap();
+    let busy = Engine::open(&path).unwrap();
+    {
+        let s = busy.lock().unwrap();
+        assert_eq!(s.schema_version().unwrap(), 9);
+        assert_eq!(s.meta("storage_v9_compaction_pending").unwrap(), Some(true));
+        assert_eq!(
+            s.conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+    }
+    drop(busy);
+    drop(legacy);
+    let e = Engine::open(&path).unwrap();
+    let s = e.lock().unwrap();
+    assert!(s
+        .meta::<bool>("storage_v9_compaction_pending")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        s.conn
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        16384
+    );
+    assert_eq!(
+        s.conn
+            .query_row("SELECT count(*) FROM source_paths", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(s.conn.query_row("SELECT group_concat(path,'') FROM (SELECT path FROM record_sources s JOIN source_paths p ON p.id=s.path_id ORDER BY path)",[],|r|r.get::<_,String>(0)).unwrap(),"ab");
+    assert_eq!(s.conn.query_row("SELECT count(*) FROM codex_event_sources s JOIN source_paths p ON p.id=s.path_id WHERE path='a'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    let (fingerprint, frame): (String, Vec<u8>) = s
+        .conn
+        .query_row("SELECT fingerprint,payload FROM usage_contexts", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(fingerprint, "original");
+    assert_eq!(
+        zstd::stream::decode_all(frame.as_slice()).unwrap(),
+        b"[ 1 ]"
+    );
+}
+
+#[test]
+fn failed_vacuum_restores_wal_and_keeps_maintenance_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retry.db");
+    // The schema can be read, but VACUUM cannot rebuild this optional collation index.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA page_size=4096; CREATE TABLE extra(value TEXT);
+        CREATE INDEX extra_value ON extra(value COLLATE NOCASE);
+        PRAGMA writable_schema=ON;
+        UPDATE sqlite_schema SET sql=replace(sql,'NOCASE','unavailable_collation') WHERE name='extra_value';
+        PRAGMA writable_schema=OFF;").unwrap();
+    drop(conn);
+    {
+        let e = Engine::open(&path).unwrap();
+        let s = e.lock().unwrap();
+        assert_eq!(s.meta("storage_v9_compaction_pending").unwrap(), Some(true));
+        assert_eq!(
+            s.conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            s.conn
+                .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4096
+        );
+        s.conn.execute_batch("DROP INDEX extra_value").unwrap();
+    }
+    Engine::compact_database(&path, false).unwrap();
+    let e = Engine::open(&path).unwrap();
+    let s = e.lock().unwrap();
+    assert!(s
+        .meta::<bool>("storage_v9_compaction_pending")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        s.conn
+            .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        16384
+    );
 }
