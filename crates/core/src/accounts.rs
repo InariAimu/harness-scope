@@ -15,10 +15,12 @@ use std::{
 const META: &str = "provider_accounts_v1";
 mod analysis;
 mod antigravity;
+mod billing;
 pub(crate) mod codex;
 mod custom;
 mod go_usage;
 mod history;
+pub mod metrics;
 mod polling;
 mod quota_history;
 pub mod sharing;
@@ -213,6 +215,15 @@ fn weekly_usage_window(item: &Stored, now: i64) -> Option<WeeklyUsageWindow> {
 }
 fn view(engine: &Engine, item: &Stored, vault: &Vault, store: &Store) -> Result<Value> {
     let mut value = json!({"account":item.account,"keyConfigured":vault.exists(&item.account.id),"canRefresh":can_refresh(&item.account,vault),"snapshot":item.snapshot,"lastAttemptAt":item.last_attempt_at,"error":item.error,"refreshing":engine.account_polling.is_refreshing(&item.account.id),"weeklyUsageWindow":weekly_usage_window(item, Utc::now().timestamp())});
+    if let Some(snapshot) = &item.snapshot {
+        value["metrics"] = metrics::project(&snapshot["data"]);
+    }
+    let zone: chrono_tz::Tz = store.config()?.timezone.parse()?;
+    let (start, renewal) = billing::period(
+        &item.account.subscription,
+        Utc::now().with_timezone(&zone).date_naive(),
+    )?;
+    value["billingPeriod"] = json!({"periodStart":start, "renewalDate":renewal});
     if item.account.shared_subscription_id.is_some() {
         value["historyVersion"] = json!(sharing::history_version(store)?);
         value["subscriptionSyncPending"] = json!(sharing::pending_count(store)?);
@@ -261,10 +272,6 @@ fn validate(input: &Save) -> Result<()> {
         );
     }
     if input.provider == "google" {
-        anyhow::ensure!(
-            input.shared_subscription_id.is_none(),
-            "Google local usage has no shared quota history"
-        );
         anyhow::ensure!(
             input.api_key.as_deref().is_none_or(|v| v.trim().is_empty()) && !input.clear_api_key,
             "Google local usage does not use an API key"
@@ -630,7 +637,7 @@ fn refresh_with(
         let observed = succeeded.then(|| item.clone());
         store.transaction(|| {
             // The CLI's report has no account identity for attributing quota history.
-            if let Some(observed) = observed.as_ref().filter(|v| v.account.provider != "google") {
+            if let Some(observed) = observed.as_ref() {
                 history::record(&store, observed, observed_at, &store.config()?.timezone)?;
                 if observed.account.provider == "openai-codex" {
                     codex::calibration::record(
@@ -808,22 +815,21 @@ fn linked_usage(engine: &Engine, id: &str, range: &str) -> Result<Value> {
         } else {
             None
         };
+        let (period_start, renewal) = billing::period(&item.account.subscription, today)?;
         let start = if let Some(window) = &weekly_window {
             window.start_date
         } else {
             let start_day = match range {
                 "today" => today,
                 "month" => month,
-                "subscription" => item.account.subscription.period_start.as_deref().map(|v| NaiveDate::parse_from_str(v, "%Y-%m-%d")).transpose()?.unwrap_or(month),
+                "subscription" => period_start,
                 _ => anyhow::bail!("Invalid usage range"),
             };
             midnight(timezone, start_day)?
         };
         let mut end = now.timestamp();
         if range == "subscription" {
-            if let Some(date) = &item.account.subscription.renewal_date {
-                end = end.min(midnight(timezone, NaiveDate::parse_from_str(date, "%Y-%m-%d")?)? - 1);
-            }
+            end = end.min(midnight(timezone, renewal)? - 1);
         }
         let selected = linked_selection(&store, &item.account, start, end)?;
         let rows = selected.rows(&store, false)?.into_iter().filter(|r| {

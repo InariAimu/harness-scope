@@ -174,16 +174,15 @@ fn cross_device_usage_counts_once_and_unpriced_usage_blocks_the_result() {
 }
 
 #[test]
-fn skips_regressing_counters_but_still_rejects_account_boundaries() {
+fn interior_reversal_and_account_changes_block_estimates() {
     let f = Fixture::new();
     let a = f.append(0, 20);
     f.append(300, 15);
     let b = f.append(1800, 30);
     f.usage("inside", 600, 5_000_000, 0);
     let result = f.estimate(a, b);
-    assert_eq!(result["status"], "ready", "{result}");
-    assert_eq!(result["ignoredObservations"], 1);
-    assert_eq!(result["totalEquivalentUsd"], "50");
+    assert_eq!(result["reason"], "quota_adjusted");
+    assert!(result["totalEquivalentUsd"].is_null());
     f.patch_observation(a, |v| v["accountRevision"] = json!("old"));
     assert_eq!(f.estimate(a, b)["reason"], "different_window");
 }
@@ -195,7 +194,7 @@ fn replenishment_blocks_cross_interval_estimates_but_keeps_both_intervals_usable
     let old_end = f.append(300, 99);
     let new_start = f.append(600, 49);
     let new_end = f.append(900, 50);
-    f.append(1200, 47); // Small delayed-device regression is still ignored.
+    f.append(1200, 47); // A small reversal also starts a new interval.
     let latest = f.append(1800, 51);
     f.usage("old", 150, 4_000_000, 0);
     f.usage("new", 750, 1_000_000, 0);
@@ -210,19 +209,19 @@ fn replenishment_blocks_cross_interval_estimates_but_keeps_both_intervals_usable
     assert_eq!(result["linkedUsd"], "1");
     assert_eq!(result["totalEquivalentUsd"], "100");
     assert_eq!(result["remainingEquivalentUsd"], "50");
-    assert_eq!(f.estimate(new_start, latest)["ignoredObservations"], 1);
+    assert_eq!(f.estimate(new_start, latest)["reason"], "quota_adjusted");
     // Even after consumption exceeds the old high-water mark, this is a boundary.
     let caught_up = f.append(2400, 100);
     assert_eq!(f.estimate(old_end, caught_up)["reason"], "quota_adjusted");
 }
 
 #[test]
-fn adjustment_threshold_is_inclusive_and_does_not_turn_small_regressions_into_boundaries() {
+fn every_reversal_is_a_boundary() {
     let f = Fixture::new();
     let a = f.append(0, 99);
     let small = f.append(300, 80);
     let boundary = f.append(600, 79);
-    assert_eq!(f.estimate(a, small)["reason"], "quota_decreased");
+    assert_eq!(f.estimate(a, small)["reason"], "quota_adjusted");
     assert_eq!(f.estimate(a, boundary)["reason"], "quota_adjusted");
 }
 
@@ -233,13 +232,18 @@ fn short_flat_rolling_unknown_and_expired_samples_do_not_produce_capacity() {
     let short = f.append(10, 30);
     assert_eq!(f.estimate(a, short)["reason"], "insufficient_span");
     let flat = f.append(1800, 20);
-    assert_eq!(f.estimate(short, flat)["reason"], "quota_decreased");
+    assert_eq!(f.estimate(short, flat)["reason"], "quota_adjusted");
     f.patch_observation(short, |v| v["windows"][0]["usedPercent"] = json!(20));
     assert_eq!(f.estimate(a, flat)["reason"], "insufficient_delta");
     f.patch_observation(flat, |v| {
         v["data"]["items"][0]["windowType"] = json!("rolling")
     });
+    assert_eq!(f.estimate(a, flat)["reason"], "different_window");
+    f.patch_observation(a, |v| {
+        v["data"]["items"][0]["windowType"] = json!("rolling")
+    });
     assert_eq!(f.estimate(a, flat)["reason"], "unsupported_window");
+    f.patch_observation(a, |v| v["data"]["items"][0]["windowType"] = json!("fixed"));
     f.patch_observation(flat, |v| {
         v["data"]["items"][0]["windowType"] = json!("fixed");
         v["windows"][0]["status"] = json!("unknown")
@@ -322,4 +326,92 @@ fn codex_requires_verified_identity_and_a_mapped_bucket_before_pricing() {
         });
     }
     assert_eq!(query("extra")["reason"], "unsupported_bucket");
+}
+
+#[test]
+fn google_prices_only_antigravity_requests_in_the_selected_model_group_across_devices() {
+    let f = Fixture::new();
+    let view = f.engine.execute("provider_account_save", json!({"provider":"google","name":"Pro","links":[
+        {"harness":"antigravity","provider":"antigravity (Session)"},{"harness":"gemini","provider":"gemini (Session)"}
+    ]})).unwrap();
+    let id = view["account"]["id"].as_str().unwrap();
+    let template = f.usage("unrelated", 400, 1_000_000, 0);
+    let s = f.engine.lock().unwrap();
+    let mut item = load(&s)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.account.id == id)
+        .unwrap();
+    let mut seq = vec![];
+    for (offset, used) in [(0, 20), (1800, 30)] {
+        item.request_id = Some(uuid::Uuid::new_v4().to_string());
+        item.snapshot = Some(
+            json!({"data":{"kind":"antigravityQuota","groups":[{"id":"first","name":"Gemini Models","windows":[{
+                "id":"weekly","name":"Weekly","durationMinutes":10080,"resetsAt":f.start+86400,"usedPercent":used,"status":"ok"
+            }]}]}}),
+        );
+        history::record(
+            &s,
+            &item,
+            chrono::DateTime::from_timestamp(f.start + offset, 0).unwrap(),
+            "UTC",
+        )
+        .unwrap();
+        seq.push(s.conn.last_insert_rowid());
+    }
+    let mut price = s.prices().unwrap()[0].clone();
+    price.provider = None;
+    price.model_id = "gemini-fixture".into();
+    s.set_meta("prices", &vec![price]).unwrap();
+    for (i, (harness, model)) in [
+        ("antigravity", "gemini-fixture"),
+        ("antigravity", "gemini-fixture"),
+        ("antigravity", "claude-fixture"),
+        ("gemini", "gemini-fixture"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = template.clone();
+        row.model = model.into();
+        row.harness = harness.into();
+        row.provider = None;
+        row.id = format!("event-{i}");
+        if i == 1 {
+            row.device_id = "remote".into();
+            s.conn
+                .execute(
+                    "INSERT INTO remote_records(device_id,id,revision,payload) VALUES(?1,?2,1,?3)",
+                    params![row.device_id, row.id, serde_json::to_string(&row).unwrap()],
+                )
+                .unwrap();
+        } else {
+            s.upsert(row, "fixture").unwrap();
+        }
+    }
+    drop(s);
+    let result = f.engine.execute("provider_account_estimate",json!({"id":id,"firstSequence":seq[0],"lastSequence":seq[1],"windowId":"weekly","bucketId":"Gemini Models"})).unwrap();
+    assert_eq!(result["status"], "ready", "{result}");
+    assert_eq!(result["requests"], 2);
+    assert_eq!(result["deviceCount"], 2);
+    assert_eq!(result["totalEquivalentUsd"], "20");
+}
+
+#[test]
+fn balance_intervals_use_signed_decimal_changes_and_split_quota_on_topups() {
+    let f = Fixture::new();
+    let mut seq = Vec::new();
+    for (i, cash) in ["9.50", "8.25", "8.25", "9.00", "8.50"].iter().enumerate() {
+        let n = f.append(i as i64 * 120, 10 + i as i64);
+        f.patch_observation(n, |v| v["data"]["items"][0]["remaining"] = json!(cash));
+        seq.push(n);
+    }
+    let estimate = |a: usize, b: usize| {
+        f.engine.execute("provider_account_estimate",
+        json!({"id":f.id,"firstSequence":seq[a],"lastSequence":seq[b],"metricKind":"balance","windowId":"weekly","unit":"USD","field":"remaining"})).unwrap()
+    };
+    assert_eq!(estimate(0, 2)["balanceChange"], "-1.25");
+    assert_eq!(estimate(2, 3)["balanceChange"], "0.75");
+    assert_eq!(estimate(0, 4)["reason"], "balance_adjusted");
+    assert_eq!(f.estimate(seq[0], seq[4])["reason"], "balance_adjusted");
 }

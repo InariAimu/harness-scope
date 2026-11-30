@@ -262,7 +262,7 @@ export function ProviderAccountEditor({
                         : v.refresh,
                       name: accountProviderName(provider, [], zh),
                       custom: provider === "custom" ? defaultCustomQuery() : undefined,
-                      sharedSubscriptionId: provider === "google" ? undefined : v.sharedSubscriptionId,
+                      sharedSubscriptionId: undefined,
                       codex:
                         provider === "openai-codex"
                           ? { plan: "plus", binaryPath: null, homePath: null }
@@ -308,8 +308,8 @@ export function ProviderAccountEditor({
                 />
                 {l("在左侧供应商列表中显示", "Show in sidebar providers")}
               </label>
-              {form.provider !== "google" && <Field label={l("跨终端订阅历史", "Subscription history across devices")} help={<>
-                {l("第一台终端创建共享订阅；其他终端同步后选择同一项。关联会补传本账号已有历史，请确认它们属于同一订阅。各终端可同时使用；保持同步以合并用量，额度回退的异常采样会被筛除。凭据和查询配置各端单独设置。", "Create a shared subscription on the first device; sync and select it on the next. Linking uploads this account’s existing history, so verify it belongs to that subscription. Devices can run concurrently; sync to merge usage. Regressing quota samples are filtered out. Credentials and query settings stay local.")}
+              <Field label={l("跨终端订阅历史", "Subscription history across devices")} help={<>
+                {l("第一台终端创建共享订阅；其他终端同步后选择同一项。关联会补传本账号已有历史，请确认它们属于同一订阅。各终端可同时使用；保持同步以合并用量，额度回升后从该采样重新测算。凭据和查询配置各端单独设置。", "Create a shared subscription on the first device; sync and select it on the next. Linking uploads this account’s existing history, so verify it belongs to that subscription. Devices can run concurrently; sync to merge usage. A quota increase starts a new measurement interval. Credentials and query settings stay local.")}
                 {initial?.account.sharedSubscriptionId && l(" 已关联的账号不能改绑；使用另一份订阅时请添加新账号。", " This binding is fixed; add a new account for another subscription.")}
               </>}>
                 <OptionSelect
@@ -332,7 +332,7 @@ export function ProviderAccountEditor({
                   {initial?.account.sharedSubscriptionId && !sharedSubscriptions.data?.some((s) => s.id === initial.account.sharedSubscriptionId) &&
                     <option value={initial.account.sharedSubscriptionId}>{initial.account.sharedSubscriptionId}</option>}
                 </OptionSelect>
-              </Field>}
+              </Field>
               {form.provider === "openai-codex" ? (
                 <section className="rounded-control border border-border p-3 space-y-3">
                   <Field label={l("参考套餐档位", "Reference plan")} help={l(
@@ -499,9 +499,9 @@ export function ProviderAccountEditor({
                   </Field>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
-                  <Field label={l("本期开始", "Period start")}>
+                  <Field label={l("账期起始日期", "Billing start date")} help={l("按原账单日逐月更新。短月取月末，未填写日期时从每月 1 日开始。", "Billing rolls forward on the original day each month. Short months use their last day. Without an anchor, the period starts on the first.")}>
                     <DatePicker
-                      aria-label={l("本期开始", "Period start")}
+                      aria-label={l("账期起始日期", "Billing start date")}
                       value={form.subscription.periodStart ?? ""}
                       onValueChange={(value) =>
                         updateSub("periodStart", value || null)

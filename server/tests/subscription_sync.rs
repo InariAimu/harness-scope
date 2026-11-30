@@ -252,3 +252,56 @@ async fn real_engine_handoff_retries_paginates_and_recovers_without_losing_histo
     }).await.unwrap();
     task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn google_quota_waits_for_server_support_without_blocking_other_subscriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(Engine::open_sync_server(&dir.path().join("server.db")).unwrap());
+    let upgraded = Arc::new(AtomicBool::new(false));
+    let flag = upgraded.clone();
+    let router = axum::Router::new()
+        .route(
+            "/health",
+            get(move || {
+                let mut caps = vec![sharing::CAPABILITY];
+                if flag.load(Ordering::SeqCst) {
+                    caps.push(sharing::GOOGLE_CAPABILITY);
+                }
+                async move {
+                    Json(json!({"protocolVersion":4,"schemaVersion":10,"recordCapabilities":caps}))
+                }
+            }),
+        )
+        .fallback_service(server_router(server.clone(), TOKEN.into()).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::task::spawn_blocking(move || {
+        let a=Engine::open(&dir.path().join("a.db")).unwrap();
+        let b=Engine::open(&dir.path().join("b.db")).unwrap();
+        configure(&a,&url); configure(&b,&url);
+        create(&a,&url,"new");
+        let save=|e: &Engine,shared:&str| e.execute("provider_account_save",json!({"provider":"google","name":"Google test","sharedSubscriptionId":shared})).unwrap();
+        let account=save(&a,"new");
+        let shared=account["account"]["sharedSubscriptionId"].as_str().unwrap();
+        let id=account["account"]["id"].as_str().unwrap();
+        let observation=uuid::Uuid::new_v4().to_string();
+        let payload=json!({"refreshId":observation,"accountId":id,"accountName":"Google test","accountRevision":"revision","provider":"google","observedAtMs":1000,"timeZone":"UTC","data":{"kind":"antigravityQuota","groups":[{"name":"Gemini Models","id":"gemini-weekly","windows":[{"id":"gemini-weekly","name":"Week","usedPercent":30,"status":"ok","resetsAt":100000,"durationMinutes":10080}]}]}});
+        a.lock().unwrap().conn.execute("INSERT INTO provider_account_observations(refresh_id,account_id,provider,observed_at_ms,payload) VALUES(?1,?2,'google',1000,?3)",rusqlite::params![observation,id,payload.to_string()]).unwrap();
+        a.sync().unwrap();
+        assert_eq!(sharing::pending_count(&a.lock().unwrap()).unwrap(),2);
+        assert_eq!(sharing::list(&server.lock().unwrap()).unwrap().len(),1);
+        upgraded.store(true,Ordering::SeqCst);
+        a.sync().unwrap(); b.sync().unwrap();
+        let bound=save(&b,shared);
+        b.sync().unwrap();
+        let history=b.execute("provider_account_history",json!({"id":bound["account"]["id"]})).unwrap();
+        assert_eq!(history["observations"].as_array().unwrap().len(),1);
+        assert_eq!(history["observations"][0]["windows"][0]["remainingPercent"],"70");
+        assert_eq!(sharing::pending_count(&a.lock().unwrap()).unwrap(),0);
+        let legacy:Value=reqwest::blocking::Client::new().get(format!("{url}/v1/subscriptions/changes")).bearer_auth(TOKEN).send().unwrap().error_for_status().unwrap().json().unwrap();
+        assert_eq!(legacy["subscriptions"].as_array().unwrap().len(),1);
+        assert!(legacy["observations"].as_array().unwrap().is_empty());
+    }).await.unwrap();
+    task.abort();
+}

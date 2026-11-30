@@ -144,9 +144,9 @@ fn shared_observations_calibrate_after_handoff_without_the_old_local_cache() {
     let astra = row("gpt-6-astra");
     let result = compute_for(&e, id, &last, &[&sol, &astra], 1);
     assert_eq!(result["windows"][0]["status"], "ready", "{result}");
-    close(&result["windows"][0]["calibrationFactor"], "0.5");
+    close(&result["windows"][0]["calibrationFactor"], "0.75");
     assert_eq!(result["windows"][0]["observations"], 2);
-    assert_eq!(result["windows"][0]["ignoredObservations"], 1);
+    assert_eq!(result["windows"][0]["ignoredObservations"], 0);
     assert_eq!(result["historyPoints"], 3);
 }
 fn close(value: &Value, expected: &str) {
@@ -233,14 +233,14 @@ fn replenishment_restarts_raw_history_and_fallback_calibration_at_the_new_remain
         let value = compute_for(&e, &id, &last, &[&old_unpriced, &sol], 1);
         let w = &value["windows"][0];
         assert_eq!(w["status"], "ready", "raw={raw}: {value}");
-        assert_eq!(w["sampleStart"], NOW - 1800);
+        assert_eq!(w["sampleStart"], NOW - 300);
         assert_eq!(w["sampleEnd"], NOW);
-        assert_eq!(w["observations"], 3);
-        assert_eq!(w["ignoredObservations"], if raw { 1 } else { 0 });
-        assert_eq!(w["deltaPercent"], "1");
+        assert_eq!(w["observations"], 2);
+        assert_eq!(w["ignoredObservations"], 0);
+        assert_eq!(w["deltaPercent"], "2");
         assert_eq!(w["linkedRequests"], 1);
         close(&w["linkedUsd"], "4.7");
-        close(&w["modelPercentPerHour"], "1");
+        close(&w["modelPercentPerHour"], "2");
         let required = Decimal::from_str(w["requiredPercentPerHour"].as_str().unwrap()).unwrap();
         let until = Decimal::from(
             last["data"]["buckets"][0]["windows"][0]["resetsAt"]
@@ -310,7 +310,7 @@ fn account_switch_and_reset_stay_isolated_while_regressions_keep_valid_history()
         .meta(&key("fixture"))
         .unwrap()
         .unwrap();
-    assert_eq!(h.len(), 2);
+    assert_eq!(h.len(), 3);
     assert_eq!(h[0].used, "10");
     assert_eq!(h[1].used, "20");
     let mut changed = snapshot(NOW + 120, 3);
@@ -334,9 +334,9 @@ fn account_switch_and_reset_stay_isolated_while_regressions_keep_valid_history()
         .meta(&key("fixture"))
         .unwrap()
         .unwrap();
-    assert_eq!(h.len(), 3);
+    assert_eq!(h.len(), 2);
     assert_eq!(h[0].at, NOW - 3600);
-    assert_eq!(h[2].at, NOW);
+    assert_eq!(h[1].at, NOW);
     let flat = compute(&e, &snapshot(NOW, 10), &[], 1);
     assert_eq!(flat["windows"][0]["reason"], "no_quota_growth");
     let mut reset = snapshot(NOW, 15);

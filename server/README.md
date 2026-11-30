@@ -44,6 +44,8 @@ docker compose up --build -d
 
 健康检查以外的接口需要 Bearer token。当前 schema 为 v10，请求协议为 v4；健康检查声明 `claude_request_timing_v2`、`subscription_history_v1`、`request_tariff_v1` 和 `model_usage_v2` 能力。升级时先更新服务端，再更新各客户端；[Image Studio 模型用量](../docs/GPT_IMG_STUDIO.md)在旧服务端上暂缓上传，其他来源继续同步。
 
+Google 额度历史使用服务端能力 `google_subscription_history_v1`。升级前客户端保留 Google 待传采样，其他订阅照常同步。服务端在旧客户端的订阅目录与分页中排除 Google；新版客户端首次启用此能力时重新读取历史，按采样 ID 去重。
+
 客户端仅向声明 `request_tariff_v1` 的服务器上传含条件价表快照的记录，否则保留这些待传项并继续同步普通记录。下载使用 `recordCapabilities=request_tariff_v1`；遇到含新快照的分页时，服务器拒绝未声明该能力的旧客户端，避免其反序列化时丢失规则信息。该能力独立于 schema 和请求协议版本。
 
 请求上传支持 gzip，下载按 Accept-Encoding 协商 gzip；解压后上传上限为 5 MiB。代理也应限制传输体，并仅开放上述同步接口。正文、项目路径、API Key 和自定义查询脚本不在同步负载中。
@@ -144,3 +146,5 @@ curl --fail http://127.0.0.1:8787/health
 ```
 
 同时检查公网 HTTPS 健康接口和需要认证的下载接口，避免只验证本机端口。令牌不写入仓库、命令参数或报告；升级共享历史时确认代理已开放两条订阅路由。
+
+支持 `subscription_metrics_v1` 的客户端可协商通用余额与窗口额度。已有供应商在传输中携带原始数据及其指标投影，服务端核对两者并沿用原有记录 ID。旧客户端继续接收原格式。新版供应商可以直接提交版本 1 的指标。

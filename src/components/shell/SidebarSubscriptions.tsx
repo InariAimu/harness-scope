@@ -4,7 +4,8 @@ import { useTranslation } from "react-i18next";
 import { AlertCircle, ArrowDown, ArrowDownUp, ArrowUp, Check, ChevronDown, RefreshCw, Wallet } from "lucide-react";
 import { providerAccountsApi as api } from "@/lib/api/providerAccounts";
 import { useProviderAccounts, useProviderSidebarOrder } from "@/lib/query/providerAccounts";
-import { accountError, nativeMoney, quotaDisplay, accountCanRefresh, customUsageValue, customRemainingPercent, orderAntigravityQuotaWindows } from "@/lib/providerAccounts";
+import { accountError, quotaDisplay, accountCanRefresh, customUsageValue } from "@/lib/providerAccounts";
+import { metricGroups, visibleBalances } from "@/lib/subscriptionMetrics";
 import { quotaCountdown, quotaWindowShortLabel, snapshotAge } from "@/lib/sidebarSubscriptions";
 import { moveProviderSidebarAccount, reconcileProviderSidebarOrder } from "@/lib/providerSidebarOrder";
 import { toast } from "@/lib/toast";
@@ -54,16 +55,12 @@ function AccountSummary({ view, now, zh, locale, onOpen, sorting }: {
   sorting: boolean;
 }) {
   const { account, snapshot } = view;
-  const data = snapshot?.data;
+  const metrics = view.metrics;
   const age = view.account.provider === "google" && !accountCanRefresh(view)
     ? (zh ? "本地用量" : "Local usage")
     : snapshotAge(snapshot?.fetchedAt, now, zh);
-  const groups = data?.kind === "codexQuota"
-    ? data.buckets.map((bucket) => ({ id: bucket.id, name: bucket.name ?? bucket.id, windows: bucket.windows }))
-    : data?.kind === "antigravityQuota" ? data.groups.map(group => ({
-      ...group, windows: orderAntigravityQuotaWindows(group.windows),
-    }))
-    : data?.kind === "quota" ? [{ id: "quota", name: "", windows: data.windows }] : [];
+  const balances = visibleBalances(metrics);
+  const groups = metricGroups(metrics, account.provider);
   const details = [account.name,
     snapshot ? `${zh ? "最后成功" : "Last success"}: ${new Date(snapshot.fetchedAt * 1000).toLocaleString(locale)}` : age,
     view.error ? accountError(view.error, zh) : null,
@@ -78,24 +75,18 @@ function AccountSummary({ view, now, zh, locale, onOpen, sorting }: {
         {view.error && <AlertCircle size={11} className="shrink-0 text-danger-text" aria-label={zh ? "刷新失败" : "Refresh failed"} />}
         {!sorting && <span className="scope-subscription-updated">{view.refreshing ? zh ? "刷新中" : "Refreshing" : age}</span>}
       </span>
-      {data?.kind === "balance" && data.balances.map((balance) => (
-        <span key={balance.currency} className="scope-subscription-balance" title={nativeMoney(balance.total, balance.currency, locale)}>
-          {nativeMoney(balance.total, balance.currency, locale)}
+      {balances.map(b => (
+        <span key={JSON.stringify([b.groupId,b.id,b.unit])} className="scope-subscription-balance" title={b.name}>
+          {customUsageValue(b.remaining ?? b.used ?? b.total ?? null,b.unit,locale)}
         </span>
       ))}
-      {data?.kind === "customUsage" && data.items.map(item => {
-        const percent = customRemainingPercent(item, now);
-        return <span key={item.id} className="block text-caption leading-5 text-fg-2 truncate" title={item.planName ?? item.id}>
-          {data.items.length > 1 && `${item.planName ?? item.id} · `}{item.remaining != null ? customUsageValue(item.remaining, item.unit, locale) : percent != null ? `${Number(percent.toFixed(1))}%` : "—"}
-        </span>;
-      })}
       {groups.map((group) => (
-        <span key={group.id} className="block">
-          {(groups.length > 1 || data?.kind === "antigravityQuota") && <span className="block truncate text-[10px] leading-4 text-fg-3">{group.name}</span>}
+        <span key={JSON.stringify(group.id)} className="block">
+          {group.name && <span className="block truncate text-[10px] leading-4 text-fg-3">{group.name}</span>}
           {group.windows.map((window) => <QuotaRow key={window.id} window={window} now={now} zh={zh} />)}
         </span>
       ))}
-      {view.account.provider !== "google" && (!data || (data.kind !== "balance" && data.kind !== "customUsage" && !groups.some((g) => g.windows.length))) && (
+      {!balances.length && !groups.length && (
         <span className="block text-caption leading-5 text-fg-3">—</span>
       )}
     </button>

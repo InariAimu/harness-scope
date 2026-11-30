@@ -71,34 +71,19 @@ fn window(
 }
 
 fn windows(data: &Value, provider: &str, at: i64, zone: chrono_tz::Tz) -> Vec<Value> {
-    match data["kind"].as_str() {
-        Some("customUsage") => data["items"].as_array().into_iter().flatten().map(|item| {
-            let view = json!({"id":item["id"],"usedPercent":item["usedPercent"].as_str().and_then(|s|s.parse::<f64>().ok()),
-                "status":if item["usedPercent"].is_null() { "unknown" } else { "ok" },
-                "resetsAt":item["resetsAt"],
-                "durationMinutes":if item["windowType"] == "fixed" { item["durationMinutes"].clone() } else { Value::Null }});
-            window(&view, None, provider, at, zone)
-        }).collect(),
-        Some("quota") => data["windows"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|w| window(w, None, provider, at, zone))
-            .collect(),
-        Some("codexQuota") => data["buckets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|b| {
-                b["windows"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(move |w| window(w, b["id"].as_str(), provider, at, zone))
-            })
-            .collect(),
-        _ => vec![],
-    }
+    let readings = metrics::project(data);
+    readings["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            let mut view = w.clone();
+            if custom::is_provider(provider) && w["windowType"] != "fixed" {
+                view["durationMinutes"] = Value::Null;
+            }
+            window(&view, w["groupId"].as_str(), provider, at, zone)
+        })
+        .collect()
 }
 
 /// The caller commits this and the latest snapshot in the same transaction.
@@ -165,6 +150,7 @@ pub(super) fn shared_payload(o: &sharing::Observation) -> Result<Value> {
 
 pub(super) fn decorate(store: &Store, row: &mut Value) -> Result<()> {
     use rusqlite::OptionalExtension;
+    row["metrics"] = metrics::project(&row["data"]);
     let shared: Option<(String, String)> = store
         .conn
         .query_row(

@@ -1,14 +1,12 @@
+import { visibleBalances } from "./subscriptionMetrics";
 import type {
   ProviderAccountObservation,
-  ProviderData,
+  SubscriptionMetrics,
 } from "@/types/providerAccounts";
-
-// Keep in sync with accounts/quota_history.rs. These are percentage points.
-export const QUOTA_ADJUSTMENT_PERCENT_POINTS = 20;
 
 export interface HistoryMetric {
   key: string;
-  kind: "balance" | "custom" | "quota";
+  kind: "balance" | "quota";
   name: string;
   unit: string;
   bucketId: string | null;
@@ -28,6 +26,8 @@ export interface HistoryPoint {
   quotaAdjustment?: true;
   /** Canonical deadline for derived Codex cycle keys and inferred anchors only. */
   cycleResetAt?: number;
+  /** Rolling deadlines may move at every refresh even when usage is unchanged. */
+  rollingSeries?: string;
 }
 
 function numeric(value: unknown) {
@@ -36,78 +36,19 @@ function numeric(value: unknown) {
   return Number.isFinite(n) ? n : null;
 }
 /** Capabilities come from returned data; a manual subscription is not a quota. */
-export function historyMetrics(data?: ProviderData): HistoryMetric[] {
+export function historyMetrics(data?: SubscriptionMetrics): HistoryMetric[] {
   const metrics: HistoryMetric[] = [];
-  const add = (
-    kind: HistoryMetric["kind"],
-    id: string,
-    name: string,
-    unit: string,
-    bucketId: string | null = null,
-    field: HistoryMetric["field"] = "remaining",
-    durationMinutes?: number,
-  ) => {
-    metrics.push({
-      key: JSON.stringify([kind, bucketId, id, field, unit]),
-      kind,
-      name,
-      unit,
-      bucketId,
-      id,
-      field,
-      durationMinutes,
-    });
-  };
-  if (data?.kind === "balance")
-    data.balances.forEach((b) =>
-      add("balance", b.currency, b.currency, b.currency),
-    );
-  if (data?.kind === "customUsage")
-    data.items.forEach((item) => {
-      const field =
-        item.remaining != null
-          ? "remaining"
-          : item.used != null
-            ? "used"
-            : "total";
-      if (item[field] != null)
-        add(
-          "custom",
-          item.id,
-          item.planName ?? item.id,
-          item.unit ?? "",
-          null,
-          field,
-        );
-      if (item.usedPercent != null)
-        add(
-          "quota",
-          item.id,
-          item.planName ?? item.id,
-          "%",
-          null,
-          "remaining",
-          item.durationMinutes ?? undefined,
-        );
-    });
-  if (data?.kind === "quota")
-    data.windows.forEach((w) =>
-      add("quota", w.id, w.id, "%", null, "remaining", w.durationMinutes),
-    );
-  if (data?.kind === "codexQuota")
-    data.buckets.forEach((b) =>
-      b.windows.forEach((w) =>
-        add(
-          "quota",
-          w.id,
-          b.name ?? b.id,
-          "%",
-          b.id,
-          "remaining",
-          w.durationMinutes,
-        ),
-      ),
-    );
+  for (const b of visibleBalances(data)) {
+    const field = b.remaining != null ? "remaining" : b.used != null ? "used" : b.total != null ? "total" : null;
+    if (!field) continue;
+    metrics.push({kind:"balance", key:JSON.stringify(["balance",b.groupId ?? null,b.id,field,b.unit]),
+      id:b.id, name:b.name, field, unit:b.unit ?? "", bucketId:b.groupId ?? null});
+  }
+  for (const w of data?.windows ?? []) {
+    metrics.push({kind:"quota",key:JSON.stringify(["quota",w.groupId,w.id]),id:w.id,
+      name:w.groupName ?? w.groupId ?? w.name,field:"remaining",unit:"%",bucketId:w.groupId,
+      durationMinutes:w.durationMinutes ?? undefined});
+  }
   return metrics;
 }
 
@@ -131,31 +72,12 @@ export function observationPoint(
     )
       value = numeric(w.remainingPercent);
     if (value != null && (value < 0 || value > 100)) value = null;
-    const custom =
-      data.kind === "customUsage"
-        ? data.items.find((i) => i.id === metric.id)
-        : null;
-    const bucket =
-      data.kind === "codexQuota"
-        ? data.buckets.find((b) => b.id === metric.bucketId)
-        : null;
-    boundary = [
-      canonicalReset ?? w?.resetsAt,
-      w?.durationMinutes,
-      bucket?.planType,
-      custom?.windowType,
-      custom?.unit,
-      custom?.total,
-      custom?.planName,
-    ];
-  } else if (metric.kind === "balance" && data.kind === "balance") {
-    value = numeric(data.balances.find((b) => b.currency === metric.id)?.total);
-  } else if (metric.kind === "custom" && data.kind === "customUsage") {
-    const item = data.items.find(
-      (i) => i.id === metric.id && (i.unit ?? "") === metric.unit,
-    );
-    value = numeric(item?.[metric.field]);
-    boundary = [item?.resetsAt, item?.windowType];
+    const item = sample.metrics?.windows.find(i => i.groupId === metric.bucketId && i.id === metric.id);
+    boundary = [canonicalReset ?? w?.resetsAt, w?.durationMinutes, item?.planType, item?.windowType, item?.unit, item?.total];
+  } else {
+    const b = sample.metrics?.balances.find(i => (i.groupId ?? null) === metric.bucketId && i.id === metric.id && (i.unit ?? "") === metric.unit);
+    value = numeric(b?.[metric.field]);
+    boundary = [canonicalReset ?? b?.resetsAt,b?.windowType,b?.available,b?.unlimited,b?.planType,b?.total];
   }
   const segment = JSON.stringify([
     sample.subscriptionId ? (sample.provider.startsWith("custom") ? "custom" : sample.provider) : sample.provider,
@@ -175,7 +97,37 @@ export function observationPoint(
   };
 }
 
-/** Small regressions are stale readings; large replenishments start measurement intervals. */
+function companionChanged(previous: ProviderAccountObservation, current: ProviderAccountObservation, metric: HistoryMetric, change: number) {
+  const relevant = (b: { groupId?: string | null }) => b.groupId == null || b.groupId === metric.bucketId;
+  const balances = (s: ProviderAccountObservation) => (s.metrics?.balances ?? []).filter(relevant);
+  const before = balances(previous), after = balances(current);
+  if (before.length !== after.length) return true;
+  for (const b of before) {
+    const next = after.find(n => n.id === b.id && n.groupId === b.groupId && n.unit === b.unit);
+    if (!next || b.total !== next.total || b.available !== next.available || b.unlimited !== next.unlimited ||
+        b.resetsAt !== next.resetsAt || b.planType !== next.planType || b.windowType !== next.windowType) return true;
+    if (metric.kind === "balance" && (b.id !== metric.id || (b.unit ?? "") !== metric.unit)) continue;
+    for (const field of ["remaining", "used", "purchased", "granted"] as const) {
+      const old = numeric(b[field]), value = numeric(next[field]);
+      if (old == null || value == null) { if (old !== value) return true; continue; }
+      const delta = Math.sign(value - old) * (field === "used" ? -1 : 1);
+      if (metric.kind === "quota" ? delta > 0 : delta !== 0 && delta !== change * (metric.field === "used" ? -1 : 1)) return true;
+    }
+  }
+  if (metric.kind === "balance") {
+    const windows = (s: ProviderAccountObservation) => (s.metrics?.windows ?? []).filter(relevant);
+    const earlier = windows(previous), later = windows(current);
+    return earlier.length !== later.length || earlier.some(w => {
+      const n = later.find(n => n.id === w.id && n.groupId === w.groupId);
+      return !n || n.resetsAt !== w.resetsAt || n.total !== w.total || n.planType !== w.planType ||
+        n.unit !== w.unit || n.windowType !== w.windowType || n.durationMinutes !== w.durationMinutes ||
+        n.status === "unknown" || w.status === "unknown" || n.usedPercent < w.usedPercent;
+    });
+  }
+  return false;
+}
+
+/** Order raw samples before splitting measurement intervals and collapsing equal runs. */
 export function historyPoints(
   samples: ProviderAccountObservation[],
   metric: HistoryMetric,
@@ -186,7 +138,8 @@ export function historyPoints(
   );
   const points: HistoryPoint[] = [];
   const revisions = new Map<string, string>();
-  const intervals = new Map<string, { floor: number; revision: number }>();
+  let direction = 0;
+  let interval = 0;
   const codexResets = new Map<string, number>();
   let epoch = 0;
   for (const sample of ordered) {
@@ -208,34 +161,38 @@ export function historyPoints(
       point = observationPoint(sample, metric, reset);
     }
     point.segment = `${point.segment}:${epoch}`;
-    const fixed = metric.kind === "quota" && w?.resetsAt != null &&
-      (sample.data.kind !== "customUsage" || sample.data.items.find((i) => i.id === metric.id)?.windowType === "fixed");
-    if (fixed && point.value != null) {
-      const interval = intervals.get(point.segment) ?? { floor: point.value, revision: 0 };
-      if (point.value > interval.floor) {
-        if (point.value - interval.floor < QUOTA_ADJUSTMENT_PERCENT_POINTS) continue;
-        interval.revision++;
-        point.quotaAdjustment = true;
-      }
-      interval.floor = point.value;
-      intervals.set(point.segment, interval);
-      point.segment = `${point.segment}:measurement:${interval.revision}`;
-    }
+    const definition = sample.metrics?.windows.find(i => i.groupId === metric.bucketId && i.id === metric.id);
+    const rolling = metric.kind === "quota" && definition?.windowType === "rolling";
+    if (rolling) point.rollingSeries = `${observationPoint(sample, metric, 0).segment}:${epoch}`;
     const previous = points.at(-1);
-    if (
-      previous &&
-      (previous.segment !== point.segment ||
-        point.at - previous.at > maxGapMs ||
-        (metric.kind === "quota" &&
-          previous.value != null &&
-          point.value != null &&
-          point.value > previous.value))
-    ) {
-      points.push({ ...point, value: null, sample: undefined, quotaAdjustment: undefined });
+    const flatRolling = point.rollingSeries != null &&
+      previous?.rollingSeries === point.rollingSeries && previous.value === point.value;
+    const base = point.segment;
+    const same = previous?.segment === `${base}:interval:${interval}`;
+    const gap = !!previous && point.at - previous.at > maxGapMs;
+    const change = previous?.value != null && point.value != null ? Math.sign(point.value-previous.value) : 0;
+    const companion = previous?.sample && companionChanged(previous.sample, sample, metric, change);
+    const reversal = same && (metric.kind === "quota" ? change > 0 : change !== 0 && direction !== 0 && change !== direction);
+    const split = previous && ((!same && !flatRolling) || gap || reversal || companion ||
+      (change !== 0 && point.at === previous.at));
+    if (!same || gap || point.value == null) direction = 0;
+    if (split) {
+      interval++;
+      if (reversal || companion) point.quotaAdjustment = true;
+      points.push({...point,value:null,sample:undefined,quotaAdjustment:undefined});
     }
+    if (change !== 0 && same && !gap) direction = change;
+    point.segment = `${base}:interval:${interval}`;
     points.push(point);
   }
-  return points;
+  // Determine gaps and revision boundaries before reducing each flat run.
+  return points.filter((point, index) => {
+    const previous = points[index - 1], next = points[index + 1];
+    return point.value == null || !previous || !next ||
+      (previous.rollingSeries ?? previous.segment) !== (point.rollingSeries ?? point.segment) ||
+      (next.rollingSeries ?? next.segment) !== (point.rollingSeries ?? point.segment) ||
+      previous.value !== point.value || next.value !== point.value;
+  });
 }
 
 /** Join display gaps, but preserve resets and quota-adjustment boundaries. */
@@ -251,6 +208,8 @@ export function historyPlotPoints(
       const w = point.sample!.windows.find(
         (w) => w.bucketId === metric.bucketId && w.windowId === metric.id,
       );
+      // A moving lookback deadline does not establish a fixed cycle start.
+      if (point.rollingSeries != null) continue;
       const anchor = w?.fullQuotaAnchor;
       if (
         !anchor || !w.activeAtSample || w.resetsAt == null ||
@@ -305,6 +264,11 @@ export function defaultHistoryPair(points: HistoryPoint[]) {
 
 export function historyEstimateReason(reason: string | null, zh: boolean) {
   const messages: Record<string, [string, string]> = {
+    balance_adjusted: [
+      "区间内余额变向或分项发生调整，请选择同一段的采样。",
+      "The balance changed direction or its components changed. Select one continuous interval.",
+    ],
+    missing_balance: ["区间内缺少同单位余额。","A matching balance is missing in this interval."],
     insufficient_span: [
       "两个采样点需相隔至少 1 分钟，且时间不能晚于当前。",
       "Choose observations at least one minute apart, before the current time.",
@@ -351,7 +315,7 @@ export function historyEstimateReason(reason: string | null, zh: boolean) {
     ],
     quota_adjusted: [
       "所选区间跨越额度上调，请选择同一测量区间内的两个采样点。",
-      "Quota increased substantially within this interval. Choose two observations in the same measurement interval.",
+      "Remaining quota increased within this interval. Choose two observations in the same measurement interval.",
     ],
     invalid_time: [
       "区间内的采样时钟不连续，请重新选择采样点。",
@@ -364,6 +328,10 @@ export function historyEstimateReason(reason: string | null, zh: boolean) {
     no_links: [
       "请先在账号编辑中关联用量路由，再重新采样。",
       "Link usage routes in Edit, then collect new samples.",
+    ],
+    unknown_google_model: [
+      "期间存在无法归入 Google 模型组的 Antigravity 请求。",
+      "Some Antigravity requests in this interval have no known Google quota group.",
     ],
     unsupported_bucket: [
       "此额度桶未关联模型计价规则，无法可靠归集同期消耗。",

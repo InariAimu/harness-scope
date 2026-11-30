@@ -47,7 +47,7 @@ pub fn server_router(engine: Arc<Engine>, token: String) -> anyhow::Result<Route
         .route(
             "/health",
             get(move || async move {
-                Json(json!({"status":"ok","appBuild":harness_scope_core::build_info::current(),"schemaVersion":schema_version,"protocolVersion":4,"supportedProtocolVersions":[1,2,3,4],"requestEncodings":["identity","gzip"],"recordCapabilities":["claude_request_timing_v2",sharing::CAPABILITY,sync::REQUEST_TARIFF_CAPABILITY,harness_scope_core::model_usage::CAPABILITY]}))
+                Json(json!({"status":"ok","appBuild":harness_scope_core::build_info::current(),"schemaVersion":schema_version,"protocolVersion":4,"supportedProtocolVersions":[1,2,3,4],"requestEncodings":["identity","gzip"],"recordCapabilities":["claude_request_timing_v2",sharing::CAPABILITY,sharing::GOOGLE_CAPABILITY,sharing::METRICS_CAPABILITY,sync::REQUEST_TARIFF_CAPABILITY,harness_scope_core::model_usage::CAPABILITY]}))
             }),
         )
         .route("/v1/push", post(push))
@@ -84,8 +84,20 @@ async fn subscription_changes(
 ) -> ApiResult {
     auth(&headers, &state.token)?;
     tokio::task::spawn_blocking(move || {
-        sharing::changes(&*state.engine.lock()?, query.after, query.limit)
-            .and_then(|v| serde_json::to_value(v).map_err(Into::into))
+        sharing::changes_with_metrics(
+            &*state.engine.lock()?,
+            query.after,
+            query.limit,
+            query
+                .record_capabilities
+                .split(',')
+                .any(|cap| cap == sharing::GOOGLE_CAPABILITY),
+            query
+                .record_capabilities
+                .split(',')
+                .any(|cap| cap == sharing::METRICS_CAPABILITY),
+        )
+        .and_then(|v| serde_json::to_value(v).map_err(Into::into))
     })
     .await
     .map_err(error)?

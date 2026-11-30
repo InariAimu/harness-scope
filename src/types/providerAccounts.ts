@@ -110,7 +110,39 @@ export interface CodexQuota {
     } | null;
   }[];
 }
+export interface BalanceMetric {
+  id: string;
+  name: string;
+  groupId?: string | null;
+  unit: string | null;
+  remaining?: string | null;
+  used?: string | null;
+  total?: string | null;
+  purchased?: string | null;
+  granted?: string | null;
+  available?: boolean | null;
+  unlimited?: boolean | null;
+  resetsAt?: number | null;
+  windowType?: "fixed" | "rolling" | null;
+  planType?: string | null;
+}
+export interface WindowMetric extends AntigravityQuotaWindow {
+  groupId: string | null;
+  groupName: string | null;
+  windowType: "fixed" | "rolling" | null;
+  planType?: string | null;
+  total?: string | null;
+  unit?: string | null;
+}
+export interface SubscriptionMetrics {
+  version: 1;
+  balances: BalanceMetric[];
+  windows: WindowMetric[];
+}
+
 export interface ProviderAccountView {
+  metrics?: SubscriptionMetrics;
+  billingPeriod?: { periodStart: string; renewalDate: string };
   historyVersion?: number;
   subscriptionSyncPending?: number;
   account: ProviderAccount;
@@ -138,6 +170,7 @@ export interface ProviderAccountObservation {
   timeZone: string;
   utcOffsetSeconds: number;
   source: "refresh";
+  metrics?: SubscriptionMetrics;
   data: ProviderData & { identity?: string | null; identitySource?: string };
   windows: {
     bucketId: string | null;
@@ -174,6 +207,9 @@ export interface ProviderAccountHistory {
   nextCursor: number | null;
 }
 export interface ProviderAccountEstimateQuery {
+  metricKind?: "balance" | "quota";
+  field?: "remaining" | "used" | "total";
+  unit?: string;
   id: string;
   firstSequence: number;
   lastSequence: number;
@@ -183,7 +219,9 @@ export interface ProviderAccountEstimateQuery {
 export interface ProviderAccountEstimate {
   status: "ready" | "unavailable";
   reason: string | null;
-  basis: "observedMix";
+  basis: "observedMix" | "observedBalance";
+  balanceChange?: string;
+  unit?: string;
   firstSequence: number;
   lastSequence: number;
   sampleStartMs: number;
@@ -195,6 +233,7 @@ export interface ProviderAccountEstimate {
   remainingEquivalentUsd?: string;
   requests: number;
   unpricedRequests: number;
+  deviceCount?: number;
   modelCount: number;
   models: { model: string; requests: number; costUsd: string }[];
 }

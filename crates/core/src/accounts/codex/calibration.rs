@@ -13,6 +13,12 @@ struct Observation {
     minutes: i64,
     reset: i64,
     used: String,
+    #[serde(default)]
+    window_id: String,
+    #[serde(default)]
+    bucket_plan: Option<String>,
+    #[serde(default)]
+    balances: Value,
 }
 fn key(id: &str) -> String {
     format!("codex_quota_history_v1:{id}")
@@ -38,6 +44,7 @@ fn points(snapshot: &Value) -> Vec<Observation> {
     let Some(at) = snapshot["fetchedAt"].as_i64() else {
         return vec![];
     };
+    let balances = &crate::accounts::metrics::project(data)["balances"];
     data["buckets"]
         .as_array()
         .into_iter()
@@ -48,7 +55,16 @@ fn points(snapshot: &Value) -> Vec<Observation> {
                 .into_iter()
                 .flatten()
                 .filter_map(move |w| {
+                    let used = w["usedPercent"].as_f64()?;
+                    if !matches!(w["status"].as_str(), Some("ok" | "rate-limited"))
+                        || !(0.0..=100.0).contains(&used)
+                    {
+                        return None;
+                    }
                     Some(Observation {
+                        window_id: w["id"].as_str()?.into(),
+                        bucket_plan: b["planType"].as_str().map(str::to_owned),
+                        balances: balances.clone(),
                         at,
                         identity: identity.into(),
                         plan: data["planType"].as_str().unwrap_or("").into(),
@@ -64,6 +80,8 @@ fn points(snapshot: &Value) -> Vec<Observation> {
 fn same(a: &Observation, b: &Observation) -> bool {
     a.identity == b.identity
         && a.plan == b.plan
+        && a.window_id == b.window_id
+        && a.bucket_plan == b.bucket_plan
         && a.bucket == b.bucket
         && a.minutes == b.minutes
         && quota_history::same_codex_reset(a.reset, b.reset)
@@ -78,46 +96,40 @@ pub(crate) fn record(
     let now = current["fetchedAt"]
         .as_i64()
         .context("Invalid Codex observation time")?;
-    let Some(current_identity) = identity(&current["data"]) else {
-        return Ok(());
-    };
-    history.retain(|p| p.identity == current_identity && p.at >= now - 8 * 86400 && p.at <= now);
-    for point in previous.into_iter().flat_map(points).chain(points(current)) {
-        if point.identity != current_identity || point.at < now - 8 * 86400 || point.at > now {
+    for snapshot in previous.into_iter().chain(std::iter::once(current)) {
+        let at = snapshot["fetchedAt"].as_i64().unwrap_or(now);
+        if at < now - 8 * 86400 || at > now || history.iter().any(|p| p.at > at) {
             continue;
         }
-        let Ok(value) = Decimal::from_str(&point.used) else {
-            continue;
-        };
-        let indexes: Vec<_> = history
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| same(p, &point))
-            .map(|(i, _)| i)
-            .collect();
-        if let Some(&last) = indexes.last() {
-            if history[last].at > point.at {
-                continue;
+        let fresh = points(snapshot);
+        // A complete snapshot also establishes which previously seen windows disappeared.
+        history.retain(|p| p.at >= now - 8 * 86400 && fresh.iter().any(|n| same(n, p)));
+        for point in fresh {
+            let indexes: Vec<_> = history
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| same(p, &point))
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(&last) = indexes.last() {
+                if crate::accounts::metrics::balance_boundary(
+                    &history[last].balances,
+                    &point.balances,
+                    Some(&point.bucket),
+                ) || (history[last].at == at && history[last].used != point.used)
+                {
+                    history.retain(|p| !same(p, &point));
+                } else if history[last].at == at {
+                    continue;
+                } else if indexes.len() >= 2
+                    && history[indexes[indexes.len() - 2]].used == point.used
+                    && history[last].used == point.used
+                {
+                    history.remove(last);
+                }
             }
-            let before = Decimal::from_str(&history[last].used).unwrap_or_default();
-            if value < before && !quota_history::is_adjustment(before, value) {
-                // This cache is derived; the complete observation remains in history.
-                continue;
-            } else if history[last].at == point.at {
-                history[last] = point;
-                continue;
-            } else if indexes.len() >= 2
-                && history[indexes[indexes.len() - 2]].used == point.used
-                && history[last].used == point.used
-                && history[indexes[indexes.len() - 2]].at / 60 == point.at / 60
-                && history[last].at / 60 == point.at / 60
-            {
-                // Keep minute anchors even across long flat percentages. Collapsing
-                // the whole plateau would turn the next rounded jump into a spike.
-                history.remove(last);
-            }
+            history.push(point);
         }
-        history.push(point);
     }
     history.sort_by_key(|p| p.at);
     if history.len() > MAX_POINTS {
@@ -155,7 +167,7 @@ pub(super) fn calculate(
     events: &[&Row],
     quote: impl Fn(&Row) -> Option<Decimal>,
 ) -> Result<Value> {
-    let mut history: Vec<Observation> = store.meta(&key(input.id))?.unwrap_or_default();
+    let history: Vec<Observation> = store.meta(&key(input.id))?.unwrap_or_default();
     // Existing installations retain their old calibration cache as a fallback. Once real
     // observations exist, both local and synchronized samples use one source of truth.
     let raw = crate::accounts::history::between(
@@ -164,23 +176,27 @@ pub(super) fn calculate(
         (input.now - 8 * 86400) * 1000,
         input.now * 1000 + 999,
     )?;
-    if !raw.is_empty() {
-        history.clear();
-        let mut revisions = std::collections::BTreeMap::new();
-        for sample in raw {
-            let source = sample["deviceId"].as_str().unwrap_or("local").to_owned();
-            let revision = sample["accountRevision"].clone();
-            if revisions
-                .insert(source, revision.clone())
-                .is_some_and(|old| old != revision)
-            {
-                history.clear();
-            }
-            history.extend(points(&json!({"fetchedAt":sample["observedAtMs"].as_i64().unwrap_or(0)/1000,"data":sample["data"]})));
-        }
-        history.sort_by_key(|p| p.at);
-        history.dedup();
-    }
+    let mut revisions = std::collections::BTreeMap::new();
+    let frames: Vec<_> = raw
+        .iter()
+        .map(|s| {
+            let at = s["observedAtMs"].as_i64().unwrap_or(0) / 1000;
+            let revision = &s["accountRevision"];
+            let changed = revisions
+                .insert(s["deviceId"].as_str(), revision)
+                .is_some_and(|r| r != revision);
+            (
+                at,
+                changed,
+                points(&json!({"fetchedAt":at,"data":s["data"]})),
+            )
+        })
+        .collect();
+    let history_points = if frames.is_empty() {
+        history.len()
+    } else {
+        frames.iter().map(|(_, _, ps)| ps.len()).sum()
+    };
     let snapshot = input.snapshot;
     let data = snapshot.map(|s| &s["data"]);
     let who = data.and_then(identity);
@@ -203,46 +219,81 @@ pub(super) fn calculate(
                     && point.reset > input.now,
                 "stale_quota"
             );
-            let mut samples: Vec<_> = history
-                .iter()
-                .filter(|p| {
-                    same(p, point)
-                        && p.at
-                            >= (input.now - input.lookback).max(point.reset - point.minutes * 60)
-                        && p.at <= point.at
-                })
-                .collect();
-            samples.sort_by_key(|p| p.at);
-            let mut high_water = Decimal::ZERO;
-            let mut segment_start = 0;
-            let mut ignored = 0;
-            let mut accepted = Vec::new();
-            for p in samples {
-                let Ok(used) = Decimal::from_str(&p.used) else {
-                    ignored += 1;
-                    continue;
-                };
-                if used < Decimal::ZERO || used > Decimal::from(100) {
-                    ignored += 1;
-                    continue;
+            let from = (input.now - input.lookback).max(point.reset - point.minutes * 60);
+            let mut samples = Vec::new();
+            if frames.is_empty() {
+                samples.extend(
+                    history
+                        .iter()
+                        .filter(|p| same(p, point) && p.at >= from && p.at <= point.at),
+                );
+            } else {
+                for (at, changed, readings) in &frames {
+                    if *at < from || *at > point.at {
+                        continue;
+                    }
+                    if *changed {
+                        samples.clear()
+                    }
+                    let mut matching = readings.iter().filter(|p| same(p, point));
+                    match (matching.next(), matching.next()) {
+                        (Some(p), None) => samples.push(p),
+                        _ => samples.clear(),
+                    }
                 }
-                if quota_history::is_adjustment(high_water, used) {
-                    // Earlier observations are valid, but belong to an older
-                    // measurement interval and must not price this interval.
-                    segment_start = accepted.len();
-                } else if used < high_water {
-                    ignored += 1;
-                    continue;
-                }
-                accepted.push(p);
-                high_water = used;
             }
-            let samples = &accepted[segment_start..];
-            result["ignoredObservations"] = json!(ignored);
+            let mut accepted: Vec<&Observation> = Vec::new();
+            let mut run_length = 0;
+            let mut conflict_at = None;
+            for p in samples {
+                if conflict_at == Some(p.at) {
+                    continue;
+                }
+                let used = Decimal::from_str(&p.used)?;
+                if let Some(last) = accepted.last() {
+                    let prior = Decimal::from_str(&last.used)?;
+                    if p.at == last.at && prior != used {
+                        accepted.clear();
+                        run_length = 0;
+                        conflict_at = Some(p.at);
+                        continue;
+                    }
+                    if used < prior
+                        || crate::accounts::metrics::balance_boundary(
+                            &last.balances,
+                            &p.balances,
+                            Some(&p.bucket),
+                        )
+                    {
+                        accepted.clear();
+                        run_length = 0;
+                    } else if p.at == last.at {
+                        continue;
+                    } else if used == prior && run_length >= 2 {
+                        accepted.pop();
+                    }
+                    if used != prior {
+                        run_length = 0
+                    }
+                }
+                run_length += 1;
+                accepted.push(p);
+            }
+            let samples = &accepted[..];
+            result["ignoredObservations"] = json!(0);
             result["observations"] = json!(samples.len());
             anyhow::ensure!(samples.len() >= 2, "insufficient_quota_history");
             let first = samples[0];
             let last = samples[samples.len() - 1];
+            anyhow::ensure!(
+                Decimal::from_str(&last.used)? == Decimal::from_str(&point.used)?
+                    && !crate::accounts::metrics::balance_boundary(
+                        &last.balances,
+                        &point.balances,
+                        Some(&point.bucket)
+                    ),
+                "insufficient_quota_history"
+            );
             let seconds = last.at - first.at;
             result["sampleStart"] = json!(first.at);
             result["sampleEnd"] = json!(last.at);
@@ -344,7 +395,7 @@ pub(super) fn calculate(
                 Decimal::from(100),
             )?;
             anyhow::ensure!(projected > Decimal::ZERO, "zero_rate");
-            let remaining = (Decimal::from(100) - Decimal::from_str(&point.used)?.max(high_water))
+            let remaining = (Decimal::from(100) - Decimal::from_str(&point.used)?)
                 .clamp(Decimal::ZERO, Decimal::from(100));
             let until = Decimal::from(point.reset - input.now);
             let lifetime = div(remaining, projected)?;
@@ -399,7 +450,7 @@ pub(super) fn calculate(
         None
     };
     Ok(
-        json!({"identityVerified":who.is_some(),"historyPoints":history.len(),"windows":windows,"currentWindowTarget":target}),
+        json!({"identityVerified":who.is_some(),"historyPoints":history_points,"windows":windows,"currentWindowTarget":target}),
     )
 }
 

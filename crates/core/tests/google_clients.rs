@@ -403,7 +403,9 @@ fn scans_are_idempotent_sync_safe_and_google_category_links_unknown_session_rout
         .unwrap()
         .iter()
         .any(|r| r["provider"] == "gemini (Session)"));
-    let account=engine.execute("provider_account_save",json!({"provider":"google","name":"Google AI","links":[{"harness":"gemini","provider":"gemini (Session)"},{"harness":"antigravity","provider":"antigravity (Session)"}]})).unwrap();
+    // Keep the dated native fixtures inside the test account's initial billing period.
+    let renewal = (chrono::Utc::now().date_naive() + chrono::Days::new(2)).to_string();
+    let account=engine.execute("provider_account_save",json!({"provider":"google","name":"Google AI","subscription":{"periodStart":"2026-11-01","renewalDate":renewal},"links":[{"harness":"gemini","provider":"gemini (Session)"},{"harness":"antigravity","provider":"antigravity (Session)"}]})).unwrap();
     assert_eq!(account["canRefresh"], true);
     assert_eq!(account["keyConfigured"], false);
     assert!(engine

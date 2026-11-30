@@ -56,7 +56,9 @@ fn linked_google_account_respects_foreground_and_background_refresh_intervals() 
         polling::due_at(&engine, &vault, Utc::now().timestamp(), Instant::now()).unwrap(),
         vec![account_id]
     );
-    let data = json!({"kind":"antigravityQuota","groups":[]});
+    let data = json!({"kind":"antigravityQuota","groups":[{"id":"gemini-weekly","name":"Gemini Models","windows":[{
+        "id":"gemini-weekly","name":"Weekly","durationMinutes":10080,"usedPercent":30,"status":"ok","resetsAt":null
+    }]}]});
     let refreshed = refresh_with(&engine, &vault, account_id, |provider, key| {
         assert_eq!(provider, "google");
         assert!(key.is_empty());
@@ -105,7 +107,48 @@ fn linked_google_account_respects_foreground_and_background_refresh_intervals() 
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(samples, 0);
+    assert_eq!(samples, 1);
+    let shared = engine
+        .execute("provider_account_save", {
+            let mut value = edit(&disabled);
+            value["sharedSubscriptionId"] = json!("new");
+            value
+        })
+        .unwrap();
+    let (_server_dir, server, _) = setup();
+    let store = engine.lock().unwrap();
+    sharing::prepare(&store).unwrap();
+    let raw: String = store
+        .conn
+        .query_row(
+            "SELECT observation_text(payload) FROM subscription_observations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let remote = server.lock().unwrap();
+    sharing::push(
+        &remote,
+        sharing::Push {
+            server_instance_id: remote.meta("server_instance_id").unwrap().unwrap(),
+            device_id: store.device_id().unwrap(),
+            subscriptions: sharing::list(&store).unwrap(),
+            observations: vec![serde_json::from_str(&raw).unwrap()],
+        },
+    )
+    .unwrap();
+    let legacy = sharing::changes_for_client(&remote, 0, 1, false).unwrap();
+    assert!(legacy.observations.is_empty() && legacy.subscriptions.is_empty());
+    let full = sharing::changes_for_client(&remote, 0, 1, true).unwrap();
+    assert_eq!(
+        full.subscriptions[0].id,
+        shared["account"]["sharedSubscriptionId"].as_str().unwrap()
+    );
+    assert_eq!(full.observations.len(), 1);
+    let payload = history::shared_payload(&full.observations[0].1).unwrap();
+    assert_eq!(payload["windows"][0]["remainingPercent"], "70");
+    assert!(payload["windows"][0]["fullQuotaAnchor"].is_null());
+    drop(store);
 
     let mut update = edit(&disabled);
     update["links"] = json!([]);
@@ -479,10 +522,23 @@ fn usage_ranges_follow_configured_midnight_and_manual_renewal_boundaries() {
             json!({"id":id,"range":"subscription"}),
         )
         .unwrap();
-    assert_eq!(period["startDate"], start);
-    assert_eq!(period["endDate"], end - 1);
-    assert_eq!(period["summary"]["totalRequests"], 2);
-    assert_eq!(period["summary"]["totalCost"], "0.3");
+    let current_month = now
+        .with_timezone(&timezone)
+        .date_naive()
+        .with_day(1)
+        .unwrap();
+    let current_start = midnight(timezone, current_month).unwrap();
+    assert_eq!(period["startDate"], current_start);
+    assert!(period["endDate"].as_i64().unwrap() >= now.timestamp());
+    let yesterday_in_period = today > current_start;
+    assert_eq!(
+        period["summary"]["totalRequests"],
+        if yesterday_in_period { 2 } else { 1 }
+    );
+    assert_eq!(
+        period["summary"]["totalCost"],
+        if yesterday_in_period { "99.3" } else { "0.3" }
+    );
     let usage = engine
         .execute("provider_account_usage", json!({"id":id,"range":"today"}))
         .unwrap();

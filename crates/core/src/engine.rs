@@ -1649,6 +1649,10 @@ impl Engine {
             caps.iter()
                 .any(|v| v == crate::accounts::sharing::CAPABILITY)
         });
+        let google_history = health["recordCapabilities"].as_array().is_some_and(|caps| {
+            caps.iter()
+                .any(|v| v == crate::accounts::sharing::GOOGLE_CAPABILITY)
+        });
         let subscription_sync = if subscription_capable {
             crate::accounts::sharing::sync(
                 self,
@@ -1656,6 +1660,11 @@ impl Engine {
                 base,
                 &config.server_token,
                 &first.server_instance_id,
+                google_history,
+                health["recordCapabilities"].as_array().is_some_and(|caps| {
+                    caps.iter()
+                        .any(|v| v == crate::accounts::sharing::METRICS_CAPABILITY)
+                }),
             )?
         } else {
             Value::Null
@@ -1680,6 +1689,9 @@ impl Engine {
         }
         if deferred > 0 {
             warnings.push(format!("Sync server needs Claude request metadata support; {deferred} Claude revisions retained locally. Other records continue syncing."));
+        }
+        if subscription_capable && !google_history && subscription_pending > 0 {
+            warnings.push("Google subscription history remains queued until the server supports google_subscription_history_v1.".into());
         }
         if !subscription_capable && subscription_pending > 0 {
             warnings.push("Sync server needs subscription_history_v1 support; subscription history retained locally. Upgrade the server and proxy routes.".into());

@@ -17,6 +17,7 @@ import { OptionSelect } from "@/components/ui/option-select";
 import { ProviderHelp } from "./ProviderHelp";
 import { providerAccountsApi as api } from "@/lib/api/providerAccounts";
 import { codexWindowLabel } from "@/lib/codexSubscription";
+import { subscriptionGroupLabel } from "@/lib/subscriptionMetrics";
 import { nativeMoney } from "@/lib/providerAccounts";
 import {
   defaultHistoryPair,
@@ -24,7 +25,6 @@ import {
   historyMetrics,
   historyPoints,
   historyPlotPoints,
-  QUOTA_ADJUSTMENT_PERCENT_POINTS,
   type HistoryMetric,
   type HistoryPoint,
 } from "@/lib/providerHistory";
@@ -86,14 +86,14 @@ export function ProviderHistoryPanel({
   const metrics = useMemo(() => {
     const found = new Map<string, HistoryMetric>();
     for (const data of [
-      view.snapshot?.data,
-      ...observations.map((o) => o.data),
+      view.metrics,
+      ...observations.map((o) => o.metrics),
     ]) {
       for (const item of historyMetrics(data))
         if (!found.has(item.key)) found.set(item.key, item);
     }
     return [...found.values()];
-  }, [view.snapshot?.data, observations]);
+  }, [view.metrics, observations]);
   const metric = metrics.find((m) => m.key === metricKey) ?? metrics[0];
   const quota = metric?.kind === "quota";
   const points = useMemo(
@@ -121,11 +121,12 @@ export function ProviderHistoryPanel({
   );
   const resetAnchors = chartPoints.filter((p) => p.resetAnchor).length;
   const adjustments = samples.filter((p) => p.quotaAdjustment).length;
-  const selected = pair ?? defaultHistoryPair(points);
+  const selected = pair?.every(sequence => samples.some(p => p.sequence === sequence))
+    ? pair : defaultHistoryPair(points);
   const ignoredSamples = observations.length - points.filter((p) => p.sample).length;
   const first = samples.find((p) => p.sequence === selected[0]);
   const last = samples.find((p) => p.sequence === selected[1]);
-  const effectiveTab = quota ? tab : "trend";
+  const effectiveTab = metric ? tab : "trend";
   const pairValid =
     !!first && !!last && first.sequence !== last.sequence && first.at < last.at;
   const estimate = useQuery({
@@ -144,10 +145,11 @@ export function ProviderHistoryPanel({
         id: view.account.id,
         bucketId: metric!.bucketId,
         windowId: metric!.id,
+        metricKind: metric!.kind, field: metric!.field, unit: metric!.unit,
         firstSequence: first!.sequence,
         lastSequence: last!.sequence,
       }),
-    enabled: expanded && effectiveTab === "estimate" && quota && pairValid,
+    enabled: expanded && effectiveTab === "estimate" && !!metric && pairValid,
     staleTime: 30_000,
   });
   const date = (at: number) =>
@@ -186,7 +188,9 @@ export function ProviderHistoryPanel({
             weekly: l("每周窗口", "Weekly window"),
             monthly: l("每月窗口", "Monthly window"),
           }[m.id] ?? m.name);
-      return `${(m.bucketId || m.name !== m.id) && m.name !== label ? `${m.name} · ` : ""}${label} · ${l("剩余比例", "Remaining")}`;
+      const groupName = subscriptionGroupLabel(view.account.provider, m.bucketId, m.name);
+      const prefix = groupName && (m.bucketId || m.name !== m.id) && groupName !== label ? `${groupName} · ` : "";
+      return `${prefix}${label} · ${l("剩余比例", "Remaining")}`;
     }
     return `${m.name} · ${m.field === "used" ? l("已用", "Used") : m.field === "total" ? l("总量", "Total") : l("余额", "Balance")}${m.unit && m.name !== m.unit ? ` (${m.unit})` : ""}`;
   };
@@ -203,8 +207,8 @@ export function ProviderHistoryPanel({
     setPicking(null);
   };
   const pick = (point?: HistoryPoint) => {
-    if (!quota || !point?.sample || point.value == null) return;
-    if (picking == null) {
+    if (!metric || !point?.sample || point.value == null) return;
+    if (picking == null || !samples.some(p => p.sequence === picking)) {
       setPicking(point.sequence);
       setPair([point.sequence]);
     } else if (picking !== point.sequence) {
@@ -258,8 +262,9 @@ export function ProviderHistoryPanel({
               "Synchronized history includes all devices on this subscription. ",
             )}
             {l(
-              `同一重置窗口内，余量较当前测量区间的最低值回升至少 ${QUOTA_ADJUSTMENT_PERCENT_POINTS} 个百分点时开始新的测量区间，保留原重置时间；小幅回升仍按延迟采样筛除，测算不能跨越额度上调点。按当前价表重算同期所有已同步设备的关联请求，保留缓存组成。尚未同步或路由外的用量、统计延迟会影响结果。额度是 API 等效估算，不是现金余额或官方保证；各窗口不能相加。总额度 = 同期模型费用 × 100 ÷ 消耗百分点；样本模型与请求档位组合改变后需重新测算。`,
-              `A rise of at least ${QUOTA_ADJUSTMENT_PERCENT_POINTS} percentage points above the current measurement interval's lowest remaining quota starts a new interval without changing the reset time. Smaller rises are filtered as delayed readings; estimates cannot cross a quota adjustment. Concurrent linked requests from synced devices are repriced using current rates and cache composition. Unsynced or unlinked usage and reporting lag affect results. Capacity is an API-equivalent estimate, not cash or a provider guarantee; windows are not additive. Capacity = concurrent model cost × 100 ÷ percentage points consumed; recalculate when the sampled model and request-tier mix changes.`,
+              "按实际采样时间比较同一指标。额度回补、余额反向、重置或套餐变化会切断测算区间。余额按原单位显示净变化；额度按同窗口的关联请求费用与消耗百分点估算。",
+              "Compare chronological readings of one metric. Replenishment, balance reversals, resets and plan changes split intervals. Balance changes use native units. Capacity uses linked request costs and percentage points consumed.",
+
             )}
           </ProviderHelp>
         </h2>
@@ -297,7 +302,7 @@ export function ProviderHistoryPanel({
               {l(`本机有 ${view.subscriptionSyncPending} 项订阅数据待同步。`, `${view.subscriptionSyncPending} subscription items pending on this device.`)}
             </p>
           )}
-          {quota && (
+          {metric && (
             <PageTabs
               value={effectiveTab}
               onValueChange={setTab}
@@ -308,7 +313,7 @@ export function ProviderHistoryPanel({
                 { value: "trend", label: l("历史趋势", "History") },
                 {
                   value: "estimate",
-                  label: l("额度测算", "Capacity estimate"),
+                  label: quota ? l("额度测算", "Capacity estimate") : l("区间净变动","Net change"),
                 },
               ]}
             />
@@ -415,7 +420,7 @@ export function ProviderHistoryPanel({
                                     {valueText(point.value)}
                                   </p>
                                   {point.resetAnchor && <p>{l("周期重置起点（按重置时间与周期长度推算）", "Cycle start (derived from reset time and duration)")}</p>}
-                                  {point.quotaAdjustment && <p>{l("额度上调，新的测量区间（重置时间不变）", "Quota increased; new measurement interval (reset unchanged)")}</p>}
+                                  {point.quotaAdjustment && <p>{l("读数变动，开始新的测量区间", "Reading changed direction or allowance changed. A new interval begins here.")}</p>}
                                 </div>
                               ) : null;
                             }}
@@ -431,7 +436,7 @@ export function ProviderHistoryPanel({
                             connectNulls={false}
                             isAnimationActive={false}
                           />
-                          {quota &&
+                          {metric &&
                             pair &&
                             [first, last]
                               .filter((p): p is HistoryPoint => !!p)
@@ -451,10 +456,10 @@ export function ProviderHistoryPanel({
                     <p className="text-caption text-fg-3" aria-live="polite">
                       {samples.length} {l("次真实采样", "actual observations")}{" "}
                       · {date(samples[0].at)} → {date(samples.at(-1)!.at)}
-                      {ignoredSamples > 0 && ` · ${l(`已筛除 ${ignoredSamples} 次额度回退采样`, `Excluded ${ignoredSamples} regressing quota samples`)}`}
-                      {adjustments > 0 && ` · ${l(`${adjustments} 次额度上调，已分段测算`, `${adjustments} quota adjustments; estimates use separate intervals`)}`}
+                      {ignoredSamples > 0 && ` · ${l(`已筛除 ${ignoredSamples} 次连续同值采样`, `Excluded ${ignoredSamples} intermediate identical samples`)}`}
+                      {adjustments > 0 && ` · ${l(`${adjustments} 处测量区间分界`, `${adjustments} measurement boundaries`)}`}
                       {resetAnchors > 0 && ` · ${l("空心点为周期重置的 100% 起点", "Hollow points mark 100% at cycle resets")}`}
-                      {quota &&
+                      {metric &&
                         ` · ${picking != null ? l("已选起点，请点击另一个采样点", "Start selected; click another observation") : l("点击两个采样点可查看区间测算，也可在测算页选择时间", "Click two observations to estimate, or select times in the estimate tab")}`}
                     </p>
                   </>
@@ -542,7 +547,11 @@ export function ProviderHistoryPanel({
                   ) : (
                     result && (
                       <div aria-live="polite" className="space-y-3">
-                        {result.status === "ready" ? (
+                        {result.status === "ready" && result.basis === "observedBalance" ? (
+                          <p className="space-x-2"><span>{l("区间净变动","Net change")}</span>
+                            <strong>{result.balanceChange} {result.unit}</strong>
+                          </p>
+                        ) : result.status === "ready" ? (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-y border-border py-3">
                             {[
                               [
@@ -581,11 +590,12 @@ export function ProviderHistoryPanel({
                             {result.deltaPercent}{" "}
                             {l("个百分点", "percentage points")} ·{" "}
                             {l("关联请求", "Linked requests")} {result.requests}{" "}
+                            {result.deviceCount != null && l(`（${result.deviceCount} 台设备）`, ` (${result.deviceCount} devices)`)}{" "}
                             · {l("同期费用", "Concurrent API equivalent")}{" "}
                             {nativeMoney(result.linkedUsd, "USD", locale)}
                           </p>
                         )}
-                        {result.status === "ready" && (
+                        {result.status === "ready" && quota && (
                           <>
                             {Number(result.deltaPercent) < 5 && (
                               <p className="text-caption text-fg-3">

@@ -32,7 +32,7 @@ import {
   ACCOUNT_PROVIDER_NAMES,
   accountError,
   nativeMoney,
-  orderAntigravityQuotaWindows,
+  customUsageValue,
   quotaDisplay,
   routeKey,
   accountCanRefresh,
@@ -43,10 +43,9 @@ import {
 import { ProviderAccountEditor } from "./ProviderAccountEditor";
 import { GoUsagePanel } from "@/components/providers/GoUsagePanel";
 import { CodexReferencePanel } from "@/components/providers/CodexReferencePanel";
-import { codexWindowLabel } from "@/lib/codexSubscription";
 import { cn } from "@/lib/utils";
 import { useProviderAccounts } from "@/lib/query/providerAccounts";
-import { CustomUsagePanel } from "@/components/providers/CustomUsagePanel";
+import { metricGroups, subscriptionGroupLabel, visibleBalances, windowLabel } from "@/lib/subscriptionMetrics";
 import { ProviderHelp } from "@/components/providers/ProviderHelp";
 import { ProviderHistoryPanel } from "@/components/providers/ProviderHistoryPanel";
 import { IconPickerPopover } from "@/components/icons/IconPickerPopover";
@@ -76,7 +75,7 @@ function QuotaCard({
       </div>
       <div className="flex items-baseline gap-2">
         <strong className="text-2xl font-semibold tabular-nums">
-          {view && !view.expired
+          {view && window?.status !== "unknown" && !view.expired
             ? `${Number(view.remaining.toFixed(1))}%`
             : "—"}
         </strong>
@@ -91,7 +90,7 @@ function QuotaCard({
         aria-label={label}
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-valuenow={view && !view.expired ? view.remaining : undefined}
+        aria-valuenow={view && window?.status !== "unknown" && !view.expired ? view.remaining : undefined}
         className="h-1.5 overflow-hidden rounded-full bg-subtle"
       >
         <div
@@ -99,7 +98,7 @@ function QuotaCard({
             "h-full rounded-full transition-[width] bg-action",
             view?.limited && "!bg-danger",
           )}
-          style={{ width: !view || view.expired ? "0%" : `${view.remaining}%` }}
+          style={{ width: !view || window?.status === "unknown" || view.expired ? "0%" : `${view.remaining}%` }}
         />
       </div>
       <p
@@ -189,7 +188,6 @@ export function ProvidersPage({
   const weeklyReady =
     !!weeklyWindow && weeklyWindow.startDate <= now && weeklyWindow.resetsAt > now;
   const effectiveRange =
-    (range === "subscription" && !account?.subscription.periodStart) ||
     (range === "weekly" && !supportsWeekly)
       ? "month"
       : range;
@@ -203,7 +201,6 @@ export function ProvidersPage({
     {
       id: "subscription",
       label: l("订阅周期", "Subscription period"),
-      disabled: !account?.subscription.periodStart,
     },
   ];
   if (supportsWeekly) {
@@ -219,8 +216,8 @@ export function ProvidersPage({
       "provider-account",
       account?.id,
       account?.links,
-      account?.subscription.periodStart,
-      account?.subscription.renewalDate,
+      selected?.billingPeriod?.periodStart,
+      selected?.billingPeriod?.renewalDate,
       effectiveRange,
       ...(effectiveRange === "weekly"
         ? [weeklyWindow?.startDate, weeklyWindow?.resetsAt, weeklyWindow?.bucket]
@@ -239,7 +236,8 @@ export function ProvidersPage({
       hour: "2-digit",
       minute: "2-digit",
     });
-  const data = selected?.snapshot?.data;
+  const readings = selected?.metrics;
+  const balances = visibleBalances(readings);
   const antigravityLinked = selected?.account.provider === "google" && accountCanRefresh(selected);
   const periodDate = (value: number) =>
     new Date(value * 1000).toLocaleString(locale, {
@@ -256,10 +254,7 @@ export function ProvidersPage({
     remote.error && remote.variables === account?.id
       ? String(remote.error)
       : selected?.error;
-  const monthlyReset =
-    data?.kind === "quota"
-      ? data.windows.find((v) => v.id === "monthly")?.resetsAt
-      : undefined;
+  const monthlyReset = readings?.windows.find(w => w.id === "monthly")?.resetsAt ?? undefined;
   const intervalText = (seconds: number) =>
     seconds === 0 ? l("关闭", "Off") : `${seconds}${l(" 秒", "s")}`;
   return (
@@ -445,182 +440,43 @@ export function ProvidersPage({
                   )}
                 </div>
               )}
-            {account!.provider === "google" ? (
-              <section className="space-y-3">
-                <div className="scope-card !p-4 space-y-1">
-                  <h2 className="text-section">{l("Antigravity 订阅额度", "Antigravity subscription quota")}</h2>
-                  <p className="text-caption text-fg-2">
-                    {antigravityLinked ? l(
-                      "显示本机 Antigravity CLI 当前登录账号的模型组额度。",
-                      "Shows model group quotas for the account signed into the local Antigravity CLI.",
-                    ) : l(
-                      "关联 Antigravity 会话路由后，可通过本机 Antigravity CLI 查询额度。",
-                      "Link the Antigravity session route to fetch quotas through the local Antigravity CLI.",
-                    )}
-                  </p>
-                </div>
-                {data?.kind === "antigravityQuota" && data.groups.map((group) => (
-                  <div key={group.id} className="space-y-2">
-                    <h3 className="text-caption text-fg-2 font-medium">{group.name}</h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {orderAntigravityQuotaWindows(group.windows).map((window) => (
-                        <QuotaCard
-                          key={window.id}
-                          window={window}
-                          label={window.durationMinutes ? codexWindowLabel(window.durationMinutes, zh) : window.name}
-                          now={now}
-                          zh={zh}
-                          date={periodDate}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </section>
-            ) : account!.custom ? (
-              data?.kind === "customUsage" ? <CustomUsagePanel data={data} zh={zh} locale={locale} timezone={snapshot.config.timezone} /> :
-              <section className="scope-card !p-4 text-caption text-fg-3">{account!.custom.enabled
-                ? l("刷新后显示自定义查询的余额或额度。", "Refresh to see balances or quotas from your custom query.")
-                : l("已用于 Provider ID 归属，可在编辑中启用用量查询。", "Provider ID links are active. Enable usage queries in Edit when needed.")}</section>
-            ) : account!.provider === "openai-codex" ? (
-              <div className="space-y-3">
-                {data?.kind === "codexQuota" ? (
-                  data.buckets.map((bucket) => (
-                    <div key={bucket.id} className="space-y-2">
-                      <p className="text-caption text-fg-2">
-                        {l("官方额度", "Provider limits")} ·{" "}
-                        {bucket.name ?? bucket.id} ·{" "}
-                        {l("套餐标识", "Plan identifier")}:{" "}
-                        {bucket.planType ?? data.planType ?? "—"}
-                      </p>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        {bucket.windows.map((window) => (
-                          <QuotaCard
-                            key={window.id}
-                            window={window}
-                            label={codexWindowLabel(window.durationMinutes, zh)}
-                            now={now}
-                            zh={zh}
-                            date={date}
-                          />
-                        ))}
-                      </div>
-                      {!bucket.windows.length && (
-                        <p className="text-caption text-fg-3">
-                          {l(
-                            "接口未提供额度窗口，不推断为无限可用。",
-                            "No quota window returned; unlimited use is not assumed.",
-                          )}
-                        </p>
-                      )}
-                      {bucket.credits && (
-                        <p className="text-caption text-fg-3">
-                          Credits: {bucket.credits.balance ?? "—"}
-                          {bucket.credits.unlimited
-                            ? l(
-                                "（接口标记 unlimited）",
-                                " (reported unlimited)",
-                              )
-                            : ""}
-                        </p>
-                      )}
-                    </div>
-                  ))
-                ) : (
-                  <section className="scope-card !p-4 text-caption text-fg-3">
-                    {l(
-                      "刷新后显示本机 Codex 登录对应的官方额度与重置时间。",
-                      "Refresh to read limits and reset times for the local Codex login.",
-                    )}
-                  </section>
-                )}
-              </div>
-            ) : account!.provider === "opencode-go" ? (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {(["rolling", "weekly", "monthly"] as const).map((id, i) => (
-                  <QuotaCard
-                    key={id}
-                    label={
-                      [
-                        l("5 小时窗口", "5-hour window"),
-                        l("每周窗口", "Weekly window"),
-                        l("每月窗口", "Monthly window"),
-                      ][i]
-                    }
-                    window={
-                      data?.kind === "quota"
-                        ? data.windows.find((v) => v.id === id)
-                        : undefined
-                    }
-                    now={now}
-                    zh={zh}
-                    date={date}
-                  />
-                ))}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {data?.kind === "balance" ? (
-                  data.balances.map((balance) => (
-                    <section
-                      key={balance.currency}
-                      className="scope-card !p-4 space-y-2"
-                    >
-                      <div className="flex justify-between text-caption text-fg-2">
-                        <span>{l("官方可用余额", "Provider balance")}</span>
-                        <span>{balance.currency}</span>
-                      </div>
-                      <strong
-                        className="block text-2xl font-semibold tabular-nums"
-                        title={`${balance.total} ${balance.currency}`}
-                      >
-                        {nativeMoney(balance.total, balance.currency, locale)}
-                      </strong>
-                      <div className="flex flex-wrap gap-x-5 gap-y-1 text-caption text-fg-3">
-                        <span>
-                          {l("充值", "Purchased")}{" "}
-                          {nativeMoney(
-                            balance.toppedUp,
-                            balance.currency,
-                            locale,
-                          )}
-                        </span>
-                        <span>
-                          {l("赠金", "Granted")}{" "}
-                          {nativeMoney(
-                            balance.granted,
-                            balance.currency,
-                            locale,
-                          )}
-                        </span>
-                      </div>
-                      {!data.available && (
-                        <p className="text-caption text-danger-text">
-                          {l(
-                            "供应商报告余额不可用",
-                            "Provider reports no available balance",
-                          )}
-                        </p>
-                      )}
-                    </section>
-                  ))
-                ) : (
-                  <section className="scope-card !p-4 space-y-2">
-                    <p className="text-caption text-fg-2">
-                      {l("官方可用余额", "Provider balance")}
-                    </p>
-                    <strong className="block text-2xl">—</strong>
-                    <p className="text-caption text-fg-3">
-                      {l(
-                        "查询后按官方原币显示充值与赠金",
-                        "Fetch to see purchased and granted balances in their original currency",
-                      )}
-                    </p>
-                  </section>
-                )}
+            {account!.provider === "google" && (
+              <div className="scope-card !p-4 space-y-1">
+                <h2 className="text-section">{l("Antigravity 订阅额度", "Antigravity subscription quota")}</h2>
+                <p className="text-caption text-fg-2">{antigravityLinked
+                  ? l("显示本机 Antigravity CLI 当前登录账号的模型组额度。","Model group quotas for the current Antigravity CLI account.")
+                  : l("关联 Antigravity 会话路由后可查询额度。","Link an Antigravity session route to fetch quota.")}</p>
               </div>
             )}
-            {account!.provider !== "google" && <ProviderHistoryPanel key={`history:${account!.id}`} view={selected} zh={zh} locale={locale} timezone={snapshot.config.timezone} usageVersion={snapshot.usageVersion} />}
+            {!!balances.length && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {balances.map(b => <section key={JSON.stringify([b.groupId,b.id,b.unit])} className="scope-card !p-4 space-y-2">
+                <div className="flex justify-between text-caption text-fg-2">
+                  <span>{[subscriptionGroupLabel(account?.provider, b.groupId), b.name].filter(Boolean).join(" · ")}</span><span>{b.unit}</span>
+                </div>
+                <strong className="block text-2xl font-semibold tabular-nums">
+                  {customUsageValue(b.remaining ?? b.used ?? b.total ?? null,b.unit,locale)}
+                </strong>
+                <div className="flex flex-wrap gap-x-5 gap-y-1 text-caption text-fg-3">
+                  {([[l("充值","Purchased"),b.purchased],[l("赠金","Granted"),b.granted],
+                    [l("已用","Used"),b.used],[l("总量","Total"),b.total]] as const).map(([label,value]) =>
+                    value != null && <span key={label}>{label} {customUsageValue(value,b.unit,locale)}</span>)}
+                  {b.resetsAt != null && <span>{l("重置","Resets")} {periodDate(b.resetsAt)}</span>}
+                  {b.available === false && <span>{l("供应商报告不可用","Provider reports unavailable")}</span>}
+                  {b.unlimited && <span>{l("供应商标记不限量","Reported unlimited")}</span>}
+                </div>
+              </section>)}
+            </div>}
+            {metricGroups(readings, account?.provider).map(group => <section key={JSON.stringify(group.id)} className="space-y-2">
+              {(group.name || group.plan) && <h3 className="text-caption text-fg-2 font-medium">{[group.name,group.plan].filter(Boolean).join(" · ")}</h3>}
+              <div className={group.windows.length === 3 ? "grid grid-cols-1 sm:grid-cols-3 gap-3" : "grid grid-cols-1 sm:grid-cols-2 gap-3"}>
+                {group.windows.map(w => <QuotaCard key={w.id} window={w} label={windowLabel(w,zh)} now={now} zh={zh} date={periodDate}/>)}
+              </div>
+            </section>)}
+            {!balances.length && !readings?.windows.length && <section className="scope-card !p-4 text-caption text-fg-3">
+              {account!.custom && !account!.custom.enabled ? l("用量查询已关闭。","Usage queries are disabled.") :
+                l("暂无余额或额度读数。","No balance or quota readings available.")}
+            </section>}
+            <ProviderHistoryPanel key={`history:${account!.id}`} view={selected} zh={zh} locale={locale} timezone={snapshot.config.timezone} usageVersion={snapshot.usageVersion} />
             <section className="scope-card !p-4">
               <div className="flex items-center justify-between mb-3">
                 <h2 className="font-semibold">
@@ -628,14 +484,14 @@ export function ProvidersPage({
                   {account!.provider === "opencode-go" && (
                     <ProviderHelp label={l("订阅信息说明", "About subscription details")}>
                       {l(
-                        "套餐、月费和续费日期保留手动填写；官方额度重置时间不代表续费时间。",
-                        "Plan, monthly fee and renewal date remain manually entered. A quota reset is not a billing renewal.",
+                        "月费和账期锚点可在编辑账号中设置。当前账期按统计时区逐月滚动，官方额度窗口有独立的重置时间。",
+                        "Set the fee and billing anchor in Edit. Billing advances monthly in your statistics time zone. Quota windows have their own reset times.",
                       )}
                     </ProviderHelp>
                   )}
                 </h2>
                 <span className="text-caption text-fg-3">
-                  {l("手动记录", "Manually entered")}
+                  {l("按自然月更新", "Updates monthly")}
                 </span>
               </div>
               <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-body">
@@ -645,8 +501,8 @@ export function ProvidersPage({
                     l("每月费用", "Monthly fee"),
                     nativeMoney(sub!.monthlyFee, sub!.currency, locale),
                   ],
-                  [l("本期开始", "Period start"), sub!.periodStart || "—"],
-                  [l("下次续费", "Next renewal"), sub!.renewalDate || "—"],
+                  [l("本期开始", "Period start"), selected.billingPeriod?.periodStart ?? sub!.periodStart ?? "—"],
+                  [sub!.renewalDate || sub!.periodStart ? l("下次续费", "Next renewal") : l("下期开始", "Next period"), selected.billingPeriod?.renewalDate ?? sub!.renewalDate ?? "—"],
                 ].map(([label, value]) => (
                   <div key={label}>
                     <dt className="text-caption text-fg-3 mb-1">{label}</dt>

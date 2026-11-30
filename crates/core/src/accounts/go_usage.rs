@@ -83,12 +83,15 @@ fn windows(
         .timestamp_opt(now, 0)
         .single()
         .context("Invalid estimation time")?;
-    let manual = account
-        .subscription
-        .period_start
-        .as_deref()
-        .map(|v| midnight(timezone, NaiveDate::parse_from_str(v, "%Y-%m-%d")?))
-        .transpose()?;
+    let manual = (account.subscription.period_start.is_some()
+        || account.subscription.renewal_date.is_some())
+    .then(|| {
+        billing::period(
+            &account.subscription,
+            time.with_timezone(&timezone).date_naive(),
+        )
+    })
+    .transpose()?;
     let mut result = Vec::new();
     for (id, seconds, fraction) in [
         ("rolling", 18000, &catalog.window_fractions.rolling),
@@ -117,11 +120,14 @@ fn windows(
             (start, "provider_window")
         } else if id == "monthly" {
             (
-                manual.unwrap_or(
-                    time.checked_sub_months(Months::new(1))
-                        .context("Invalid month")?
-                        .timestamp(),
-                ),
+                manual
+                    .map(|(day, _)| midnight(timezone, day))
+                    .transpose()?
+                    .unwrap_or(
+                        time.checked_sub_months(Months::new(1))
+                            .context("Invalid month")?
+                            .timestamp(),
+                    ),
                 if manual.is_some() {
                     "manual_period"
                 } else {
@@ -132,18 +138,7 @@ fn windows(
             (now - seconds, "lookback")
         };
         let end = if basis == "manual_period" {
-            account
-                .subscription
-                .renewal_date
-                .as_deref()
-                .map(|v| {
-                    Ok::<_, anyhow::Error>(
-                        midnight(timezone, NaiveDate::parse_from_str(v, "%Y-%m-%d")?)? - 1,
-                    )
-                })
-                .transpose()?
-                .unwrap_or(now)
-                .min(now)
+            now.min(midnight(timezone, manual.context("Missing billing period")?.1)? - 1)
         } else {
             now
         };

@@ -3,7 +3,17 @@
 use super::*;
 use rusqlite::{params, OptionalExtension};
 
+pub const METRICS_CAPABILITY: &str = "subscription_metrics_v1";
+const LEGACY_PROVIDERS: [&str; 5] = [
+    "deepseek",
+    "opencode-go",
+    "openai-codex",
+    "google",
+    "custom",
+];
+
 pub const CAPABILITY: &str = "subscription_history_v1";
+pub const GOOGLE_CAPABILITY: &str = "google_subscription_history_v1";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -85,6 +95,130 @@ fn quota_windows(value: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn validate_metric_data(data: &Value) -> Result<()> {
+    fields(data, &["kind", "version", "balances", "windows"])?;
+    anyhow::ensure!(
+        data["version"].as_u64() == Some(metrics::VERSION.into()),
+        "Unsupported metric version"
+    );
+    for (collection, permitted) in [
+        (
+            "balances",
+            &[
+                "id",
+                "name",
+                "unit",
+                "groupId",
+                "planType",
+                "remaining",
+                "used",
+                "total",
+                "purchased",
+                "granted",
+                "available",
+                "unlimited",
+                "resetsAt",
+                "windowType",
+            ][..],
+        ),
+        (
+            "windows",
+            &[
+                "id",
+                "name",
+                "groupId",
+                "groupName",
+                "planType",
+                "windowType",
+                "usedPercent",
+                "status",
+                "durationMinutes",
+                "resetsAt",
+                "unit",
+                "total",
+            ][..],
+        ),
+    ] {
+        let mut seen = HashSet::new();
+        for item in items(data, collection, 128)? {
+            fields(item, permitted)?;
+            let required_key = item["id"].as_str().context("Missing metric identifier")?;
+            anyhow::ensure!(
+                !required_key.is_empty()
+                    && seen.insert((
+                        item["groupId"].as_str(),
+                        required_key,
+                        if collection == "balances" {
+                            item["unit"].as_str()
+                        } else {
+                            None
+                        }
+                    )),
+                "Duplicate or empty metric"
+            );
+            anyhow::ensure!(item["name"].is_string(), "Missing metric name");
+            for (key, value) in item.as_object().unwrap() {
+                if value.is_null() {
+                    continue;
+                }
+                let valid = match key.as_str() {
+                    "usedPercent" => value.as_f64().is_some_and(|v| (0.0..=100.0).contains(&v)),
+                    "remaining" | "used" | "total" | "purchased" | "granted" => {
+                        value.as_str().is_some_and(|s| s.parse::<Decimal>().is_ok())
+                    }
+                    "available" | "unlimited" => value.is_boolean(),
+                    "resetsAt" => value
+                        .as_i64()
+                        .is_some_and(|t| t > 0 && chrono::DateTime::from_timestamp(t, 0).is_some()),
+                    "durationMinutes" => value.as_i64().is_some_and(|v| (1..=527040).contains(&v)),
+                    "status" => matches!(value.as_str(), Some("ok" | "rate-limited" | "unknown")),
+                    "windowType" => matches!(value.as_str(), Some("fixed" | "rolling")),
+                    _ => value.as_str().is_some_and(|s| s.len() <= 320),
+                };
+                anyhow::ensure!(valid, "Invalid metric field");
+            }
+            if collection == "windows" {
+                anyhow::ensure!(
+                    matches!(
+                        item["status"].as_str(),
+                        Some("ok" | "rate-limited" | "unknown")
+                    ) && (item["usedPercent"].is_number() || item["status"] == "unknown"),
+                    "Missing quota status or reading"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// Preserve the exact legacy source on negotiated transfers so old mirrors, immutable
+// IDs and provider-specific calculations round-trip without a database rewrite.
+fn encode_metrics(o: &mut Observation) {
+    if o.data["kind"] != "subscriptionMetrics" {
+        let envelope =
+            json!({"kind":"metricSnapshot","metrics":metrics::project(&o.data),"source":o.data});
+        if serde_json::to_vec(&envelope).is_ok_and(|bytes| bytes.len() <= 160 * 1024) {
+            o.data = envelope;
+        }
+    }
+}
+fn decode_metrics(o: &mut Observation) -> Result<()> {
+    if o.data["kind"] == "metricSnapshot" {
+        fields(&o.data, &["kind", "metrics", "source"])?;
+        anyhow::ensure!(
+            LEGACY_PROVIDERS.contains(&o.provider.as_str())
+                && o.data["source"]["kind"] != "metricSnapshot",
+            "Invalid source representation"
+        );
+        anyhow::ensure!(
+            metrics::project(&o.data["source"]) == o.data["metrics"],
+            "Metric projection mismatch"
+        );
+        o.data = o.data["source"].take();
+    }
+    Ok(())
+}
+
 fn validate(o: &Observation) -> Result<()> {
     for id in [&o.id, &o.subscription_id, &o.account_id] {
         uuid(id)?;
@@ -109,6 +243,9 @@ fn validate(o: &Observation) -> Result<()> {
         serde_json::to_vec(&o.data)?.len() <= 65536,
         "Quota observation too large"
     );
+    if o.data["kind"] == "subscriptionMetrics" && !LEGACY_PROVIDERS.contains(&o.provider.as_str()) {
+        return validate_metric_data(&o.data);
+    }
     match (o.provider.as_str(), o.data["kind"].as_str()) {
         ("deepseek", Some("balance")) => {
             fields(&o.data, &["kind", "available", "balances"])?;
@@ -130,6 +267,25 @@ fn validate(o: &Observation) -> Result<()> {
                 quota_windows(b)?;
                 if !b["credits"].is_null() {
                     fields(&b["credits"], &["hasCredits", "unlimited", "balance"])?;
+                }
+            }
+        }
+        ("google", Some("antigravityQuota")) => {
+            fields(&o.data, &["kind", "groups"])?;
+            for group in items(&o.data, "groups", 32)? {
+                fields(group, &["id", "name", "windows"])?;
+                for w in items(group, "windows", 20)? {
+                    fields(
+                        w,
+                        &[
+                            "id",
+                            "name",
+                            "durationMinutes",
+                            "usedPercent",
+                            "status",
+                            "resetsAt",
+                        ],
+                    )?;
                 }
             }
         }
@@ -161,7 +317,9 @@ fn validate(o: &Observation) -> Result<()> {
             Value::Object(m) if ["", "credits"].contains(&key) => {
                 m.iter().all(|(k, v)| leaves(v, k))
             }
-            Value::Array(a) if ["balances", "windows", "buckets", "items"].contains(&key) => {
+            Value::Array(a)
+                if ["balances", "windows", "buckets", "items", "groups"].contains(&key) =>
+            {
                 a.iter().all(|v| leaves(v, ""))
             }
             Value::Object(_) | Value::Array(_) => false,
@@ -191,7 +349,12 @@ pub fn list(store: &Store) -> Result<Vec<SubscriptionInfo>> {
 fn insert_subscription(store: &Store, sub: &SubscriptionInfo, pending: bool) -> Result<()> {
     uuid(&sub.id)?;
     anyhow::ensure!(
-        ["deepseek", "opencode-go", "openai-codex", "custom"].contains(&sub.provider.as_str())
+        !sub.provider.is_empty()
+            && sub.provider.len() <= 64
+            && sub
+                .provider
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             && !sub.name.trim().is_empty()
             && sub.name.len() <= 320,
         "Invalid shared subscription"
@@ -350,7 +513,8 @@ pub fn push(store: &Store, request: Push) -> Result<Ack> {
         }
         let subs = list(store)?;
         let mut accepted = Vec::new();
-        for o in request.observations {
+        for mut o in request.observations {
+            decode_metrics(&mut o)?;
             validate(&o)?;
             anyhow::ensure!(
                 o.device_id == request.device_id,
@@ -389,28 +553,61 @@ pub fn push(store: &Store, request: Push) -> Result<Ack> {
     })
 }
 pub fn changes(store: &Store, after: i64, limit: usize) -> Result<Changes> {
+    changes_for_client(store, after, limit, true)
+}
+
+pub fn changes_for_client(
+    store: &Store,
+    after: i64,
+    limit: usize,
+    google: bool,
+) -> Result<Changes> {
+    anyhow::ensure!(
+        after >= 0 && (1..=500).contains(&limit),
+        "Invalid subscription cursor"
+    );
+    changes_with_metrics(store, after, limit, google, false)
+}
+pub fn changes_with_metrics(
+    store: &Store,
+    after: i64,
+    limit: usize,
+    google: bool,
+    generic: bool,
+) -> Result<Changes> {
     anyhow::ensure!(
         after >= 0 && (1..=500).contains(&limit),
         "Invalid subscription cursor"
     );
     let mut stmt = store.conn.prepare(
-        "SELECT seq,payload FROM server_subscription_observations WHERE seq>? ORDER BY seq LIMIT ?",
+        "SELECT seq,payload FROM server_subscription_observations WHERE seq>?1 AND (?3 OR json_extract(payload,'$.provider')<>'google') AND (?4 OR json_extract(payload,'$.provider') IN ('deepseek','opencode-go','openai-codex','google','custom')) ORDER BY seq LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![after, limit + 1], |r| {
+        .query_map(params![after, limit + 1, google, generic], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let has_more = rows.len() > limit;
-    let observations = rows
+    let mut observations = rows
         .into_iter()
         .take(limit)
         .map(|(seq, p)| Ok((seq, serde_json::from_str(&p)?)))
         .collect::<Result<Vec<_>>>()?;
+    if generic {
+        for (_, o) in &mut observations {
+            encode_metrics(o)
+        }
+    }
     let next_cursor = observations.last().map(|(s, _)| *s).unwrap_or(after);
     Ok(Changes {
         server_instance_id: store.meta("server_instance_id")?.unwrap(),
-        subscriptions: list(store)?,
+        subscriptions: list(store)?
+            .into_iter()
+            .filter(|s| {
+                (google || s.provider != "google")
+                    && (generic || LEGACY_PROVIDERS.contains(&s.provider.as_str()))
+            })
+            .collect(),
         observations,
         next_cursor,
         has_more,
@@ -420,7 +617,11 @@ pub fn apply(store: &Store, response: &Changes) -> Result<()> {
     store.transaction(|| {
         for sub in &response.subscriptions { insert_subscription(store, sub, false)?; }
         let subs = list(store)?;
-        for (_, o) in &response.observations {
+        for (_, wire) in &response.observations {
+            let mut decoded;
+            let o = if wire.data["kind"]=="metricSnapshot" {
+                decoded=wire.clone(); decode_metrics(&mut decoded)?; &decoded
+            } else {wire};
             validate(o)?;
             anyhow::ensure!(subs.iter().any(|s| s.id == o.subscription_id && s.provider == o.provider), "Unknown observation subscription");
             let payload = history::shared_payload(o)?;
@@ -444,10 +645,25 @@ pub(crate) fn sync(
     base: &str,
     token: &str,
     instance: &str,
+    google: bool,
+    generic: bool,
 ) -> Result<Value> {
     {
         let s = engine.lock()?;
         prepare(&s)?;
+        // The legacy cursor may already have advanced past older Google samples.
+        // Replay once on a feed change; stable observation IDs deduplicate the replay.
+        if s.meta::<bool>("subscription_feed_google")?.unwrap_or(false) != google
+            || s.meta::<bool>("subscription_feed_metrics")?
+                .unwrap_or(false)
+                != generic
+        {
+            s.transaction(|| {
+                s.set_meta("subscription_download_cursor", &0)?;
+                s.set_meta("subscription_feed_metrics", &generic)?;
+                s.set_meta("subscription_feed_google", &google)
+            })?;
+        }
         if s.meta::<String>("subscription_server_instance")?.as_deref() != Some(instance) {
             s.transaction(|| {
                 s.set_meta("subscription_download_cursor", &0)?;
@@ -464,16 +680,13 @@ pub(crate) fn sync(
     }
     let mut uploaded = 0;
     loop {
-        let request = {
+        let mut request = {
             let s = engine.lock()?;
-            // 50 maximum-size observations plus descriptors stay below the decoded 5 MiB limit.
-            let mut stmt = s.conn.prepare("SELECT observation_text(payload) FROM subscription_observations WHERE pending=1 ORDER BY id LIMIT 50")?;
+            // Bound negotiated envelopes and descriptors below the decoded 5 MiB limit.
+            let mut stmt = s.conn.prepare("SELECT observation_text(o.payload) FROM subscription_observations o JOIN shared_subscriptions s ON s.id=o.subscription_id WHERE o.pending=1 AND (?1 OR s.provider<>'google') AND (?2 OR s.provider IN ('deepseek','opencode-go','openai-codex','google','custom')) ORDER BY o.id LIMIT 16")?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
+                .query_map([google, generic], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            if rows.is_empty() && pending_count(&s)? == 0 {
-                break;
-            }
             let observations = rows
                 .into_iter()
                 .map(|p| serde_json::from_str::<Observation>(&p).map_err(Into::into))
@@ -483,12 +696,17 @@ pub(crate) fn sync(
                 .map(|o| o.subscription_id.clone())
                 .collect();
             let mut stmt = s.conn.prepare(
-                "SELECT id FROM shared_subscriptions WHERE pending=1 ORDER BY id LIMIT ?",
+                "SELECT id FROM shared_subscriptions WHERE pending=1 AND (?2 OR provider<>'google') AND (?3 OR provider IN ('deepseek','opencode-go','openai-codex','google','custom')) ORDER BY id LIMIT ?1",
             )?;
             let pending = stmt
-                .query_map([200 - needed.len()], |r| r.get::<_, String>(0))?
+                .query_map(params![200 - needed.len(), google, generic], |r| {
+                    r.get::<_, String>(0)
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             needed.extend(pending);
+            if needed.is_empty() {
+                break;
+            }
             Push {
                 device_id: s.device_id()?,
                 server_instance_id: instance.into(),
@@ -499,6 +717,11 @@ pub(crate) fn sync(
                 observations,
             }
         };
+        if generic {
+            for o in &mut request.observations {
+                encode_metrics(o)
+            }
+        }
         let expected: HashSet<_> = request.observations.iter().map(|o| o.id.clone()).collect();
         let response: Ack = client
             .post(format!("{base}/v1/subscriptions/push"))
@@ -543,6 +766,17 @@ pub(crate) fn sync(
             .get(format!("{base}/v1/subscriptions/changes"))
             .bearer_auth(token)
             .query(&[("after", cursor), ("limit", 500)])
+            .query(&[(
+                "recordCapabilities",
+                [
+                    google.then_some(GOOGLE_CAPABILITY),
+                    generic.then_some(METRICS_CAPABILITY),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(","),
+            )])
             .send()?
             .error_for_status()?
             .json()?;

@@ -12,6 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn model_group(model: &str) -> Option<&'static str> {
+    let name = model.rsplit('/').next()?.to_ascii_lowercase();
+    let family = name.split(['-', '_', ' ']).next()?;
+    match family {
+        "gemini" => Some("Gemini Models"),
+        "claude" | "gpt" => Some("Claude and GPT models"),
+        _ => None,
+    }
+}
+
 pub(super) fn linked(links: &[Link]) -> bool {
     links
         .iter()

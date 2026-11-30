@@ -130,6 +130,7 @@ fn sequential_handoff_backfills_history_and_estimates_across_reversed_local_sequ
     assert_eq!(estimate["linkedUsd"], "10");
     assert_eq!(estimate["totalEquivalentUsd"], "100");
     assert_eq!(estimate["requests"], 2);
+    assert_eq!(estimate["deviceCount"], 2);
     let page = b
         .execute("provider_account_history", json!({"id":bid,"limit":1}))
         .unwrap();
@@ -169,7 +170,7 @@ fn sequential_handoff_backfills_history_and_estimates_across_reversed_local_sequ
 }
 
 #[test]
-fn interleaved_devices_keep_usage_exact_and_filter_delayed_quota_counters() {
+fn interleaved_devices_keep_usage_exact_within_each_monotone_interval() {
     let (_da, a) = engine();
     let (_db, b) = engine();
     let (_ds, server) = engine();
@@ -185,8 +186,8 @@ fn interleaved_devices_keep_usage_exact_and_filter_delayed_quota_counters() {
         let (e, id) = if i % 2 == 0 { (&a, aid) } else { (&b, bid) };
         append(e, id, start + i as i64 * 180, used, reset);
     }
-    usage(&a, "a-request", start + 300);
-    usage(&b, "b-request", start + 600);
+    usage(&a, "a-request", start + 930);
+    usage(&b, "b-request", start + 990);
     for e in [&b, &a, &b, &a, &b] {
         exchange(e, &server.lock().unwrap());
     }
@@ -197,15 +198,20 @@ fn interleaved_devices_keep_usage_exact_and_filter_delayed_quota_counters() {
         let estimate = e.execute("provider_account_estimate", json!({
             "id":id,"firstSequence":rows[6]["sequence"],"lastSequence":rows[0]["sequence"],"windowId":"weekly"
         })).unwrap();
+        assert_eq!(estimate["reason"], "quota_adjusted");
+        let estimate = e.execute("provider_account_estimate", json!({
+            "id":id,"firstSequence":rows[1]["sequence"],"lastSequence":rows[0]["sequence"],"windowId":"weekly"
+        })).unwrap();
         assert_eq!(estimate["status"], "ready", "{estimate}");
-        assert_eq!(estimate["ignoredObservations"], 3);
+        assert_eq!(estimate["deviceCount"], 2);
+        assert_eq!(estimate["ignoredObservations"], 0);
         assert_eq!(estimate["requests"], 2);
         assert_eq!(estimate["linkedUsd"], "10");
-        assert_eq!(estimate["totalEquivalentUsd"], "50");
+        assert_eq!(estimate["totalEquivalentUsd"], "200");
         let stale = e.execute("provider_account_estimate", json!({
             "id":id,"firstSequence":rows[6]["sequence"],"lastSequence":rows[1]["sequence"],"windowId":"weekly"
         })).unwrap();
-        assert_eq!(stale["reason"], "quota_decreased");
+        assert_eq!(stale["reason"], "quota_adjusted");
     }
 }
 
@@ -225,9 +231,9 @@ fn synchronized_replenishment_starts_a_new_interval_on_both_devices() {
     append(&a, aid, start, 99, reset);
     append(&b, bid, start + 600, 49, reset);
     append(&a, aid, start + 1200, 50, reset);
-    append(&b, bid, start + 1500, 48, reset); // Still a delayed counter, not an adjustment.
+    append(&b, bid, start + 1500, 48, reset);
     append(&b, bid, start + 1800, 51, reset);
-    usage(&a, "new-interval-request", start + 900);
+    usage(&a, "new-interval-request", start + 1650);
     // Price configuration stays local, so install the same fixture rates on B.
     let prices = a.lock().unwrap().prices().unwrap();
     b.lock().unwrap().set_meta("prices", &prices).unwrap();
@@ -244,12 +250,13 @@ fn synchronized_replenishment_starts_a_new_interval_on_both_devices() {
         })).unwrap()
         };
         assert_eq!(estimate(4)["reason"], "quota_adjusted");
-        let current = estimate(3);
+        assert_eq!(estimate(3)["reason"], "quota_adjusted");
+        let current = estimate(1);
         assert_eq!(current["status"], "ready", "{current}");
-        assert_eq!(current["ignoredObservations"], 1);
-        assert_eq!(current["deltaPercent"], "2");
+        assert_eq!(current["ignoredObservations"], 0);
+        assert_eq!(current["deltaPercent"], "3");
         assert_eq!(current["requests"], 1);
-        assert_eq!(current["totalEquivalentUsd"], "250");
+        assert_eq!(current["totalEquivalentUsd"], "166.666666666667");
     }
 }
 
@@ -381,4 +388,62 @@ fn v5_upgrade_preserves_device_and_existing_history_before_explicit_backfill() {
     bind(&e, &view, "new");
     assert_eq!(history_rows(&e, id)[0]["refreshId"], before[0]["refreshId"]);
     assert_eq!(pending_count(&e.lock().unwrap()).unwrap(), 2);
+}
+
+#[test]
+fn negotiated_metric_feed_preserves_ids_and_accepts_native_adapters() {
+    let (_da, a) = engine();
+    let (_ds, server) = engine();
+    let account = account(&a, Some("new"));
+    append(
+        &a,
+        account["account"]["id"].as_str().unwrap(),
+        1792500000,
+        10,
+        1792510000,
+    );
+    let s = server.lock().unwrap();
+    let local = a.lock().unwrap();
+    let mut push_request = request(&local, &s);
+    let source = push_request.observations[0].clone();
+    encode_metrics(&mut push_request.observations[0]);
+    push(&s, push_request).unwrap();
+    let page = changes_with_metrics(&s, 0, 500, true, true).unwrap();
+    let wire = &page.observations[0].1;
+    assert_eq!(wire.id, source.id);
+    assert_eq!(wire.data["source"], source.data);
+    assert_eq!(wire.data["metrics"]["windows"][0]["usedPercent"], 10.0);
+    apply(&local, &page).unwrap();
+    apply(&local, &page).unwrap();
+    assert_eq!(
+        changes_for_client(&s, 0, 500, true).unwrap().observations[0].1,
+        source
+    );
+    let mut forged = wire.clone();
+    forged.data["metrics"]["windows"][0]["usedPercent"] = json!(0);
+    assert!(decode_metrics(&mut forged).is_err());
+    let mut native = request(&local, &s);
+    let id = uuid::Uuid::new_v4().to_string();
+    native.subscriptions[0].id = id.clone();
+    native.subscriptions[0].provider = "fixture-adapter".into();
+    let o = &mut native.observations[0];
+    o.id = uuid::Uuid::new_v4().to_string();
+    o.provider = "fixture-adapter".into();
+    o.subscription_id = id;
+    o.data = json!({"kind":"subscriptionMetrics","version":1,"balances":[{"id":"credits","name":"Credits","unit":"credits","remaining":"2.50"}],"windows":[]});
+    push(&s, native).unwrap();
+    assert_eq!(
+        changes_with_metrics(&s, 0, 500, true, true)
+            .unwrap()
+            .observations
+            .len(),
+        2
+    );
+    assert_eq!(
+        changes_for_client(&s, 0, 500, true)
+            .unwrap()
+            .observations
+            .len(),
+        1
+    );
 }
