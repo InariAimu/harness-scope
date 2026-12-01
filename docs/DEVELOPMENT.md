@@ -53,6 +53,8 @@ npm run desktop:installer
 
 NSIS 安装包位于 `target/release/bundle/nsis/`。安装范围为当前 Windows 用户。应用沿用 `%APPDATA%/dev.inariaimu.harness-scope/` 数据目录。安装前退出正在运行的便携版，包括托盘中的实例。
 
+在 GitHub Actions 的 `checks` 运行页面，从 Artifacts 下载 `harness-scope-windows-x64-ci`，其中包含 Windows x64 调试版 EXE、NSIS 测试安装包及其临时签名。正式安装和更新请使用 GitHub Release 中的签名安装包。
+
 本机最新已验证产物集中在 [releases/](../releases/README.md)，按 `windows-x86_64/`（桌面版）和 `linux-x86_64/`（同步服务端）区分，并附构建清单与 SHA-256。可执行文件和生成清单不进入 Git；该目录不是独立便携数据目录，也不会自动发布到 GitHub。
 
 ## GitHub Actions 构建

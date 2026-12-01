@@ -54,6 +54,18 @@ jobs:
           if ($decoded -notmatch "(?m)^trusted comment:.*\bversion:$([regex]::Escape($version))\s*$") {
             throw "The updater signature does not contain the expected version $version."
           }
+          if (-not (Test-Path -LiteralPath 'target/debug/harness-scope-desktop.exe' -PathType Leaf)) {
+            throw "The desktop executable is missing."
+          }
+      - name: Upload Windows x64 binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-scope-windows-x64-ci
+          if-no-files-found: error
+          path: |
+            target/debug/harness-scope-desktop.exe
+            target/debug/bundle/nsis/*-setup.exe
+            target/debug/bundle/nsis/*-setup.exe.sig
   linux-server:
     runs-on: ubuntu-latest
     steps:
