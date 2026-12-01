@@ -60,7 +60,7 @@ Copilot 的完整 Credits／PRU 计量、Agent Host 和 CLI 导入仍未实现�
 
 ## 开始使用
 
-在 [GitHub Releases](https://github.com/InariAimu/harness-scope/releases) 下载 Windows x64、Linux x64 和 macOS 通用桌面程序；Linux 另提供同步服务端。各文件的依赖、签名状态和校验方法见对应版本的发布说明。自动更新尚未配置。
+在 [GitHub Releases](https://github.com/InariAimu/harness-scope/releases) 下载 Windows x64、Linux x64 和 macOS 通用桌面程序；Linux 另提供同步服务端。各文件的依赖、签名状态和校验方法见对应版本的发布说明。Windows x64 用户安装支持更新的发行版后，可在「设置 → 关于」检查并安装更新。
 
 也可以从源码运行：
 

@@ -42,7 +42,19 @@ jobs:
           cache-on-failure: true
       - run: npm ci
       - run: node scripts/release.mjs prepare
-      - run: npm run desktop:build -- -- --locked
+      - name: Prepare Windows updater configuration
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        shell: pwsh
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "Set the TAURI_SIGNING_PRIVATE_KEY repository secret." }
+          node scripts/prepare-desktop-release.mjs output/tauri-windows-updater.json
+      - name: Build Windows desktop and sign its NSIS update
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri -- build --ci --config src-tauri/tauri.release.conf.json --config output/tauri-windows-updater.json --bundles nsis -- --locked
       - name: Verify startup
         shell: pwsh
         run: |

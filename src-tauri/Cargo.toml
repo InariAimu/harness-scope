@@ -22,6 +22,7 @@ anyhow.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 auto-launch = "0.6"
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [dev-dependencies]
 tempfile = "3"

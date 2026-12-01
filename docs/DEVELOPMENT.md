@@ -45,7 +45,13 @@ npm run tauri -- build --debug --no-bundle -- --locked
 | release | `target/release/harness-scope-desktop.exe` |
 | debug | `target/debug/harness-scope-desktop.exe` |
 
-两个命令都会执行前端版本检查、TypeScript 检查和 Vite 构建。当前 `bundle.active=false`，不生成安装器；签名和自动更新未配置。其他平台需要在对应系统安装依赖并验证构建。
+两个命令都会执行前端版本检查、TypeScript 检查和 Vite 构建。如需 Windows x64 安装包，使用 Windows x64 的 MSVC 工具链，在仓库根目录执行：
+
+```powershell
+npm run desktop:installer
+```
+
+NSIS 安装包位于 `target/release/bundle/nsis/`。安装范围为当前 Windows 用户。应用沿用 `%APPDATA%/dev.inariaimu.harness-scope/` 数据目录。安装前退出正在运行的便携版，包括托盘中的实例。
 
 本机最新已验证产物集中在 [releases/](../releases/README.md)，按 `windows-x86_64/`（桌面版）和 `linux-x86_64/`（同步服务端）区分，并附构建清单与 SHA-256。可执行文件和生成清单不进入 Git；该目录不是独立便携数据目录，也不会自动发布到 GitHub。
 
@@ -62,26 +68,35 @@ npm run tauri -- build --debug --no-bundle -- --locked
 
 ## 三平台 Release
 
-[Release packages](../.github/workflows/release.yml) 是手动触发的正式版本打包流程。它在 Windows、Ubuntu 22.04 和 macOS runner 上分别生成 Windows x64 EXE、Linux x64 AppImage/DEB 与同步服务端压缩包，以及兼容 Apple Silicon/Intel 的 macOS 通用 DMG。macOS 最低版本为 11.0；Linux 构建要求 glibc 2.35+，DEB 还需要 WebKitGTK 4.1。
+[Release packages](../.github/workflows/release.yml) 是手动触发的正式版本打包流程。Windows x64 产物包含 EXE、NSIS 安装包、更新签名和 `latest.json`。Ubuntu 22.04 runner 生成 Linux x64 AppImage/DEB 和同步服务端压缩包。macOS runner 生成兼容 Apple Silicon/Intel 的通用 DMG。macOS 最低版本为 11.0，Linux 构建要求 glibc 2.35+，DEB 还需要 WebKitGTK 4.1。
+
+首次打包前，用 `npm run tauri -- signer generate -w <仓库外的私钥路径>` 生成更新签名密钥。将公钥内容配置为 GitHub 仓库变量 `TAURI_UPDATER_PUBLIC_KEY`，将对应私钥内容配置为仓库 Secret `TAURI_SIGNING_PRIVATE_KEY`。密钥有密码时，再配置 Secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。后续版本继续使用同一对密钥，已安装版本会用内嵌公钥验证后续安装包。
 
 工作流以选定提交为源，在 runner 内创建与应用版本一致的本地标签来生成正式构建标识。已有标签若指向其他提交会拒绝构建。流程仅上传 Actions artifacts，不修改远程标签或发布 Release；应先完成所有平台构建及同一提交的 `checks`，再发布：
 
 ```powershell
-gh workflow run release.yml --ref main -f tag=v0.3.0
+$tag = 'v0.3.1' # 替换为已同步的应用版本。
+gh workflow run release.yml --ref main -f "tag=$tag"
 gh run list --workflow release.yml
-# 使用上一步实际成功的运行 ID。
-gh run download <RUN_ID> -n release-assets -D output/release-v0.3.0/assets
+$runId = '替换为实际成功的运行 ID'
+$assets = "output/release-$tag/assets"
+gh run download $runId -n release-assets -D $assets
 # 按 build-manifest.json 核对提交、平台和版本，并校验 SHA256SUMS.txt。
-git tag -a v0.3.0 <VERIFIED_COMMIT> -m "Harness Scope v0.3.0"
-git push origin refs/tags/v0.3.0
-gh release create v0.3.0 'output/release-v0.3.0/assets/*' --verify-tag --draft --title 'Harness Scope v0.3.0' --notes-file .github/release-notes/v0.3.0.md
-gh release view v0.3.0
-gh release edit v0.3.0 --draft=false --latest
+$commit = '替换为已验证的提交'
+git tag -a $tag $commit -m "Harness Scope $tag"
+git push origin "refs/tags/$tag"
+gh release create $tag "$assets/*" --verify-tag --draft --title "Harness Scope $tag" --notes-file ".github/release-notes/$tag.md"
+gh release view $tag
+gh release edit $tag --draft=false --latest
 ```
 
 下载文件的完整性由 `SHA256SUMS.txt` 和 `build-manifest.json` 记录，后者也保留各架构的源代码提交及实际构建身份。缺少平台、混入开发构建或校验和不符时，汇总步骤失败。
 
-发布配置 [tauri.release.conf.json](../src-tauri/tauri.release.conf.json) 仅在打包时启用，不改变日常 Windows EXE 构建。当前 Windows 未签名；macOS 使用 ad-hoc 签名，未配置 Developer ID 或 Apple 公证，首次安装可能需要用户在系统安全设置中确认。自动更新未配置。
+发布配置 [tauri.release.conf.json](../src-tauri/tauri.release.conf.json) 仅在打包时启用。Windows 安装包使用 Tauri 更新签名。macOS 使用 ad-hoc 签名，首次安装可能需要用户在系统安全设置中确认。
+
+Windows 用户首次从 Release 下载并安装 `*-setup.exe`。之后在「设置 → 关于 → 应用更新」点击「检查更新」，再确认下载并安装提示中的版本。应用从最新 GitHub Release 下载与平台匹配的安装包，验证签名后启动安装程序。
+
+正式发布前，用 Windows x64 测试机安装较旧的签名安装包，准备独立的测试数据，再通过更新入口下载并安装下一版。确认重启后版本更新、原数据可读，再检查已是最新版本时的提示。
 
 ## 浏览器开发与合成演示
 

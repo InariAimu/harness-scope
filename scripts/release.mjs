@@ -19,12 +19,36 @@ export function expectedAssets(platform, tag) {
   assert.match(tag, /^v\d+\.\d+\.\d+$/);
   const prefix = `harness-scope-${tag}`;
   const assets = {
-    windows: [`${prefix}-windows-x86_64.exe`],
+    windows: [
+      `${prefix}-windows-x86_64.exe`,
+      `${prefix}-windows-x86_64-setup.exe`,
+      `${prefix}-windows-x86_64-setup.exe.sig`,
+      'latest.json',
+    ],
     linux: [`${prefix}-linux-x86_64.AppImage`, `${prefix}-linux-amd64.deb`, `${prefix}-service-linux-x86_64.tar.gz`],
     macos: [`${prefix}-macos-universal.dmg`],
   };
   assert.ok(assets[platform], `Unknown platform: ${platform}`);
   return assets[platform];
+}
+
+export function windowsUpdateManifest(tag, repository, signatureFile) {
+  const [, installer] = expectedAssets('windows', tag);
+  const version = tag.slice(1);
+  assert.match(repository ?? '', /^[\w.-]+\/[\w.-]+$/, 'Set GITHUB_REPOSITORY to the release repository');
+  const signature = signatureFile.trim();
+  assert.match(signature, /^[A-Za-z0-9+/]+={0,2}$/, 'Invalid Windows updater signature');
+  const comment = Buffer.from(signature, 'base64').toString('utf8')
+    .split(/\r?\n/).find(line => line.startsWith('trusted comment:'));
+  assert.ok(comment?.split(/\s+/).includes(`version:${version}`), 'Windows updater signature version mismatch');
+  const update = {
+    url: `https://github.com/${repository}/releases/download/${tag}/${installer}`,
+    signature,
+  };
+  return {
+    version,
+    platforms: { 'windows-x86_64': update, 'windows-x86_64-nsis': update },
+  };
 }
 
 export function validateBuildInfo(info, { tag, commit, target }) {
@@ -94,6 +118,12 @@ function stage(platform) {
   mkdirSync(directory, { recursive: true });
   if (platform === 'windows') {
     copyFileSync(join(ROOT, 'target', 'release', 'harness-scope-desktop.exe'), join(directory, names[0]));
+    const installer = oneFile(join(ROOT, 'target', 'release', 'bundle', 'nsis'), '-setup.exe');
+    copyFileSync(installer, join(directory, names[1]));
+    copyFileSync(`${installer}.sig`, join(directory, names[2]));
+    const signature = readFileSync(join(directory, names[2]), 'utf8');
+    const updateManifest = windowsUpdateManifest(ctx.tag, process.env.GITHUB_REPOSITORY, signature);
+    writeFileSync(join(directory, names[3]), JSON.stringify(updateManifest, null, 2) + '\n');
   } else if (platform === 'linux') {
     const bundles = join(ROOT, 'target', 'release', 'bundle');
     copyFileSync(oneFile(join(bundles, 'appimage'), '.AppImage'), join(directory, names[0]));

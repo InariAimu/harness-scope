@@ -6,6 +6,9 @@ use serde_json::Value;
 use std::sync::Arc;
 use tauri::Manager;
 
+#[cfg(target_os = "windows")]
+mod updates;
+
 #[tauri::command]
 async fn command(
     app: tauri::AppHandle,
@@ -59,6 +62,8 @@ fn main() {
         .on_window_event(desktop::on_window_event);
     let builder = builder.plugin(tauri_plugin_dialog::init()).setup(|app| {
         #[cfg(target_os = "windows")]
+        updates::setup(app.handle())?;
+        #[cfg(target_os = "windows")]
         if let Some(window) = app.get_webview_window("main") {
             window.set_decorations(false)?;
             // Preserve the layout viewport across DPI scales (1500x1000 at 150%).
@@ -82,7 +87,10 @@ fn main() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         command,
         desktop::desktop_settings,
-        desktop::save_desktop_settings
+        desktop::save_desktop_settings,
+        updates::desktop_updates_enabled,
+        updates::desktop_check_update,
+        updates::desktop_install_update
     ]);
     #[cfg(not(target_os = "windows"))]
     let builder = builder.invoke_handler(tauri::generate_handler![command]);
