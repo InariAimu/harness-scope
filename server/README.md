@@ -20,6 +20,14 @@ cargo test -p harness-scope-service --locked
 cargo build -p harness-scope-service --release --locked
 ```
 
+## 墨水屏等只读设备
+
+同步服务可选启用独立的 `GET /v1/display/snapshot`。在服务的环境文件中配置随机的 `HARNESS_SCOPE_DISPLAY_TOKEN`（至少 24 个字符，与同步 token 分开），重启服务并在 HTTPS 代理中放行这个精确路径。未配置时该路径返回 404。设备通过 `Authorization: Bearer <display-token>` 访问。同步接口继续使用 `HARNESS_SCOPE_TOKEN`。
+
+默认响应含 `version`、Unix 秒 `asOf` 和 `subscriptions`。每个订阅有目录 ID、名称、供应商、采样毫秒时间 `observedAtMs`、余额 `balances` 与额度窗口 `windows`。`usedPercent` 为已用百分比，`resetsAt` 单位为秒；空采样保留目录和空列表。读取使用单独的只读 SQLite 连接。
+
+附加 `?include=usageToday` 返回默认全部设备、UTC+8 当天的汇总和 24 个小时桶。未来小时为 null，已过的空小时为零。汇总含 API 等价成本的美元十进制字符串、计价覆盖数、请求数、模型用量记录数、真实消耗 Tokens 和 0–1 缓存命中率（未知时为 null）。可附加 `&deviceId=<设备ID>` 筛选用量；订阅余额在设备间共享。读取的是服务器已收到的最新有效修订，删除的请求排除。同一时间只执行一个显示查询，忙时返回 503，设备可在下一次唤醒时重试。
+
 ## Docker Compose
 
 仓库中的 [compose.yaml](../compose.yaml) 使用同一个环境变量：

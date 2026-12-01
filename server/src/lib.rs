@@ -1,3 +1,4 @@
+mod display;
 use axum::{
     extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode},
@@ -38,6 +39,17 @@ fn auth(headers: &HeaderMap, token: &str) -> Result<(), (StatusCode, Json<Value>
     }
 }
 pub fn server_router(engine: Arc<Engine>, token: String) -> anyhow::Result<Router> {
+    server_router_with_display(engine, token, None)
+}
+pub fn server_router_with_display(
+    engine: Arc<Engine>,
+    token: String,
+    display_token: Option<String>,
+) -> anyhow::Result<Router> {
+    let extra = match display_token {
+        Some(secret) if !secret.is_empty() => display::router(&engine, secret, &token)?,
+        _ => Router::new(),
+    };
     anyhow::ensure!(
         token.len() >= 24,
         "Set a server token of at least 24 characters"
@@ -60,7 +72,7 @@ pub fn server_router(engine: Arc<Engine>, token: String) -> anyhow::Result<Route
         .with_state(ServerState {
             engine,
             token: Arc::new(token),
-        }))
+        }).merge(extra))
 }
 async fn push_subscriptions(
     State(state): State<ServerState>,

@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, str::FromStr};
 
+pub mod display;
 pub(crate) mod range_cache;
 mod speed;
 
@@ -23,25 +24,26 @@ struct SummaryValue<'a> {
     subscription: bool,
 }
 pub fn summary(records: &[UsageRecord]) -> Value {
-    aggregate(records.iter().map(|r| {
-        SummaryValue {
-            model_usage: r.model_usage.as_ref(),
-            cache_breakdown_unknown: r.harness == "lmstudio"
-                || r.model_usage
-                    .as_ref()
-                    .is_some_and(|m| !m.cache_breakdown_known),
-            tokens: &r.tokens,
-            count: r.count,
-            amount: r.cost.amount_usd.as_deref(),
-            status: r.status_code,
-            converted: r
-                .cost
-                .conversion
+    aggregate(records.iter().map(record_value))
+}
+fn record_value(r: &UsageRecord) -> SummaryValue<'_> {
+    SummaryValue {
+        model_usage: r.model_usage.as_ref(),
+        cache_breakdown_unknown: r.harness == "lmstudio"
+            || r.model_usage
                 .as_ref()
-                .is_some_and(|c| c.units_per_usd.is_some()),
-            subscription: r.cost.billing_basis.as_deref() == Some("subscription_usage"),
-        }
-    }))
+                .is_some_and(|m| !m.cache_breakdown_known),
+        tokens: &r.tokens,
+        count: r.count,
+        amount: r.cost.amount_usd.as_deref(),
+        status: r.status_code,
+        converted: r
+            .cost
+            .conversion
+            .as_ref()
+            .is_some_and(|c| c.units_per_usd.is_some()),
+        subscription: r.cost.billing_basis.as_deref() == Some("subscription_usage"),
+    }
 }
 pub(crate) fn summary_rows(records: &[Row]) -> Value {
     aggregate(records.iter().map(|r| {
