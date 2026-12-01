@@ -20,16 +20,31 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: npm ci
+      - id: npm_install
+        run: npm ci
       - run: npm run version:check
       - run: npm run test:version
       - run: npm run test:release
       - run: npm test
       - run: python -m unittest discover -s scripts -p "test_*.py"
       - run: cargo fmt --all --check
-      - run: cargo test --workspace --locked
+      - name: Test Rust workspace
+        shell: pwsh
+        run: |
+          $testLog = Join-Path $env:RUNNER_TEMP 'rust-tests.log'
+          cargo test --workspace --locked 2>&1 | Tee-Object -FilePath $testLog
+          $testExit = $LASTEXITCODE
+          if ($testExit -ne 0) {
+            $summary = (Get-Content $testLog -Tail 40) -join "`n"
+            if ($summary.Length -gt 6000) { $summary = $summary.Substring($summary.Length - 6000) }
+            $summary = $summary.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=Windows Rust tests failed::$summary"
+            exit $testExit
+          }
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build and sign a test NSIS installer
+        id: windows_package
+        if: ${{ !cancelled() && steps.npm_install.outcome == 'success' }}
         shell: pwsh
         run: |
           $key = Join-Path $env:RUNNER_TEMP 'ci-updater.key'
@@ -58,6 +73,7 @@ jobs:
             throw "The desktop executable is missing."
           }
       - name: Upload Windows x64 binaries
+        if: ${{ !cancelled() && steps.windows_package.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: harness-scope-windows-x64-ci
