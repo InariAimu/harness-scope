@@ -96,7 +96,7 @@ gh release edit $tag --draft=false --latest
 
 发布配置 [tauri.release.conf.json](../src-tauri/tauri.release.conf.json) 仅在打包时启用。Windows 安装包使用 Tauri 更新签名。macOS 使用 ad-hoc 签名，首次安装可能需要用户在系统安全设置中确认。
 
-Windows 用户首次从 Release 下载并安装 `*-setup.exe`。之后在「设置 → 关于 → 应用更新」点击「检查更新」，再确认下载并安装提示中的版本。应用从最新 GitHub Release 下载与平台匹配的安装包，验证签名后启动安装程序。
+Windows 便携 EXE 在「设置 → 关于 → 应用更新」提供首次安装指引。退出便携版，从 Release 下载并安装 `*-setup.exe`，再从开始菜单打开应用，即可继续使用原有数据，并在关于页检查更新。确认更新后，应用从最新 GitHub Release 下载安装包，验证签名后启动安装程序。
 
 正式发布前，用 Windows x64 测试机安装较旧的签名安装包，准备独立的测试数据，再通过更新入口下载并安装下一版。确认重启后版本更新、原数据可读，再检查已是最新版本时的提示。
 

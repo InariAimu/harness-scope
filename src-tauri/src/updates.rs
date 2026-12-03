@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::time::Duration;
+use tauri::utils::{config::BundleType, platform::bundle_type};
 use tauri::{async_runtime::Mutex, ipc::Channel, AppHandle, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -20,7 +21,8 @@ pub fn desktop_updates_enabled(app: AppHandle) -> bool {
 }
 
 fn updater_configured(app: &AppHandle) -> bool {
-    app.config().plugins.0.contains_key("updater")
+    matches!(bundle_type(), Some(BundleType::Nsis))
+        && app.config().plugins.0.contains_key("updater")
 }
 
 #[tauri::command]

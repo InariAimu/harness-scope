@@ -71,7 +71,7 @@ export function DesktopUpdates() {
       )}
       {enabled.data === false && (
         <p className="text-caption text-fg-3">
-          {l("请先从 GitHub 安装签名发行版，以启用应用内更新。", "Install the signed release from GitHub to enable in-app updates.")}
+          {l("从 GitHub 发行版下载并运行 Windows 安装包（*-setup.exe），再从开始菜单打开，即可在此更新。", "Download and run the Windows installer (*-setup.exe) from GitHub Releases, then open the app from the Start menu to check for updates here.")}
         </p>
       )}
       {enabled.data && (
