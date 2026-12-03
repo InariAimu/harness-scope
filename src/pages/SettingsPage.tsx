@@ -21,6 +21,7 @@ import { DatePicker } from "@/components/ui/date-picker";
 import { AccentColorSettings } from "@/components/settings/AccentColorSettings";
 import { NetworkSettings } from "@/components/settings/NetworkSettings";
 import { DesktopSettings } from "@/components/settings/DesktopSettings";
+import { DesktopUpdates } from "@/components/settings/DesktopUpdates";
 import { AutoSaveInput } from "@/components/settings/AutoSaveInput";
 import { SettingsAutosave } from "@/lib/settingsAutosave";
 import { isWindows } from "@/lib/platform";
@@ -544,6 +545,7 @@ export function SettingsPage({
                   "UI components and pricing rules adapted from CC Switch e8880e6, Copyright Jason Young. See third_party for license and provenance.",
                 )}
               </p>
+              {isTauri() && isWindows() && <DesktopUpdates />}
             </section>
           )}
         </div>

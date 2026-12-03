@@ -15,6 +15,7 @@
     "test": "vitest run",
     "desktop": "tauri dev",
     "desktop:build": "tauri build --no-bundle",
+    "desktop:installer": "tauri build --bundles nsis -- --locked",
     "tauri": "tauri"
   },
   "dependencies": {
