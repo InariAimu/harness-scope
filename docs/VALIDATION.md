@@ -27,7 +27,7 @@ Linux 服务端的独立检查：
 cargo test -p harness-scope-core -p harness-scope-service --locked
 ```
 
-CI 分别在 Windows 和 Linux 执行这些检查；原生窗口交互、安装器和真实账号行为需另行验证。测试数量以本次输出为准，不在文档中维护易过时的累计数字。
+CI 分别在 Windows 和 Linux 执行这些检查。Windows 的 `core-and-ui` 作业另用同一临时密钥构建两个版本，在隔离 runner 上启动便携 EXE 和已安装应用，通过「关于」页从本机 HTTPS 测试源更新。作业摘要记录签名失败后的重试、自动重启前后的版本与进程、用量记录、设备身份和设置保留结果。其他原生窗口交互和真实账号行为仍需分别验证。
 
 ## 按变更选择重点
 

@@ -82,6 +82,15 @@ jobs:
             target/debug/harness-scope-desktop.exe
             target/debug/bundle/nsis/*-setup.exe
             target/debug/bundle/nsis/*-setup.exe.sig
+      - name: Exercise an installed Windows update and automatic restart
+        timeout-minutes: 18
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.55.0 psutil==7.0.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -u scripts/ci/windows_update.py
   linux-server:
     runs-on: ubuntu-latest
     steps:
