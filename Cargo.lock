@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "harness-scope-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "harness-scope-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "auto-launch",
@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "harness-scope-service"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
