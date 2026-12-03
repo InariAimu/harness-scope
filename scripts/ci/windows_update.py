@@ -137,9 +137,17 @@ def attach(pw, port):
             return None
 
     browser = pw.chromium.connect_over_cdp(wait_for("WebView2 debugging endpoint", endpoint))
-    page = wait_for("application WebView", lambda: next(
-        (p for c in browser.contexts for p in c.pages if "tauri.localhost" in p.url), None))
-    page.get_by_title(SETTINGS).click(timeout=45000)
+    context = browser.contexts[0]
+    # A new WebView may still be at about:blank when CDP attaches. Let
+    # Playwright dispatch the page and navigation events while we wait.
+    with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
+        print("WebView2 targets:", [(t["type"], t["url"]) for t in json.load(response)])
+    page = context.pages[0] if context.pages else context.wait_for_event("page", timeout=30000)
+    try:
+        page.get_by_title(SETTINGS).click(timeout=45000)
+    except Error:
+        print("WebView2 page:", page.url, page.locator("body").inner_text(timeout=3000)[:800])
+        raise
     return page
 
 
