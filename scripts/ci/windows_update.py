@@ -88,7 +88,9 @@ def start_feed(work):
         "-subj", "/CN=Harness Scope CI loopback", "-addext", "subjectAltName=IP:127.0.0.1",
         "-addext", "extendedKeyUsage=serverAuth", "-keyout", key, "-out", cert,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    run("certutil", "-user", "-addstore", "Root", cert)
+    # The CurrentUser Root store prompts on an interactive desktop. The hosted
+    # runner can provision its disposable machine store without that dialog.
+    run("certutil", "-f", "-addstore", "Root", cert, timeout=30)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
         functools.partial(http.server.SimpleHTTPRequestHandler, directory=public))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -261,4 +263,4 @@ if __name__ == "__main__":
             server.shutdown()
             server.server_close()
             thumbprint = hashlib.sha1(ssl.PEM_cert_to_DER_cert((work / "localhost.crt").read_text())).hexdigest()
-            run("certutil", "-user", "-delstore", "Root", thumbprint)
+            run("certutil", "-delstore", "Root", thumbprint, timeout=30)
