@@ -344,6 +344,20 @@ impl Store {
             .conn
             .query_row("SELECT COUNT(*) FROM pending_usage", [], |r| r.get(0))?)
     }
+    // Called in the transaction that disconnects sync or applies a new instance's first page.
+    pub(crate) fn reset_usage_sync(&self, instance: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM record_timings WHERE device_id<>?1",
+            [self.device_id()?],
+        )?;
+        self.conn.execute_batch(
+            "DELETE FROM mirror_facts; DELETE FROM archive_chunks WHERE origin='remote';",
+        )?;
+        self.set_meta("download_cursor", &0i64)?;
+        self.set_meta("remote_instance_id", &instance)?;
+        self.requeue_all()
+    }
+
     pub fn requeue_all(&self) -> Result<()> {
         self.conn.execute("INSERT INTO pending_usage(id,revision,caps) SELECT f.id,f.revision,f.caps FROM local_facts f WHERE f.device_id=?1 ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,caps=excluded.caps,fallback=NULL WHERE excluded.revision>pending_usage.revision AND pending_usage.fallback IS NULL",[self.device_id()?])?;
         Ok(())

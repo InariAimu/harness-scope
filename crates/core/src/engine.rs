@@ -453,16 +453,13 @@ impl Engine {
                 }
                 s.transaction(|| {
                     if old.server_url != c.server_url {
-                        s.conn.execute(
-                            "DELETE FROM record_timings WHERE device_id<>?1",
-                            [s.device_id()?],
-                        )?;
-                        s.conn.execute_batch("DELETE FROM mirror_facts; DELETE FROM archive_chunks WHERE origin='remote';")?;
-                        s.set_meta("download_cursor", &0i64)?;
-                        s.set_meta("remote_instance_id", &String::new())?;
+                        // A configured URL can be another route to the same database.
+                        // Sync checks the instance ID after authenticating the new route.
+                        if c.server_url.trim().is_empty() {
+                            s.reset_usage_sync("")?;
+                        }
                         s.set_meta("remote_schema_version", &Option::<u32>::None)?;
                         s.set_meta("remote_schema_checked_at", &Option::<i64>::None)?;
-                        s.requeue_all()?;
                     }
                     s.set_meta("config", &c)
                 })?;
@@ -1528,45 +1525,47 @@ impl Engine {
         let model_usage = health["recordCapabilities"]
             .as_array()
             .is_some_and(|caps| caps.iter().any(|v| v == crate::model_usage::CAPABILITY));
-        let mut cursor = self.lock()?.meta::<i64>("download_cursor")?.unwrap_or(0);
-        let mut first: ChangesResponse = client
-            .get(format!("{base}/v1/changes"))
-            .query(&[("after", cursor), ("limit", 500), ("protocolVersion", 4)])
-            .query(&[("recordCapabilities", sync::RECORD_CAPABILITIES)])
-            .bearer_auth(&config.server_token)
-            .send()?
-            .error_for_status()?
-            .json()?;
-        let instance = self
-            .lock()?
-            .meta::<String>("remote_instance_id")?
-            .unwrap_or_default();
-        if instance != first.server_instance_id {
-            let s = self.lock()?;
-            s.transaction(|| {
-                s.conn.execute(
-                    "DELETE FROM record_timings WHERE device_id<>?1",
-                    [s.device_id()?],
-                )?;
-                s.conn.execute_batch(
-                    "DELETE FROM mirror_facts; DELETE FROM archive_chunks WHERE origin='remote';",
-                )?;
-                s.set_meta("download_cursor", &0i64)?;
-                s.set_meta("remote_instance_id", &first.server_instance_id)?;
-                s.requeue_all()
-            })?;
-            cursor = 0;
-            drop(s);
-            first = client
+        let fetch_changes = |after: i64| -> Result<ChangesResponse> {
+            Ok(client
                 .get(format!("{base}/v1/changes"))
-                .query(&[("after", cursor), ("limit", 500), ("protocolVersion", 4)])
+                .query(&[("after", after), ("limit", 500), ("protocolVersion", 4)])
                 .query(&[("recordCapabilities", sync::RECORD_CAPABILITIES)])
                 .bearer_auth(&config.server_token)
                 .send()?
                 .error_for_status()?
-                .json()?;
+                .json()?)
+        };
+        let (cursor, previous_instance) = {
+            let s = self.lock()?;
+            (
+                s.meta::<i64>("download_cursor")?.unwrap_or(0),
+                s.meta::<String>("remote_instance_id")?.unwrap_or_default(),
+            )
+        };
+        let mut first = fetch_changes(cursor)?;
+        anyhow::ensure!(
+            !first.server_instance_id.is_empty(),
+            "Missing sync server instance ID"
+        );
+        if previous_instance == first.server_instance_id {
+            sync::apply_changes(&*self.lock()?, &first)?;
+        } else {
+            if cursor != 0 {
+                let initial_page = fetch_changes(0)?;
+                anyhow::ensure!(
+                    initial_page.server_instance_id == first.server_instance_id,
+                    "Server changed during download; retry"
+                );
+                first = initial_page;
+            }
+            // Install the new baseline and its first page together. A failed read or
+            // invalid record leaves the previous mirror and its upload queue intact.
+            let s = self.lock()?;
+            s.transaction(|| {
+                s.reset_usage_sync(&first.server_instance_id)?;
+                sync::apply_changes(&s, &first)
+            })?;
         }
-        sync::apply_changes(&*self.lock()?, &first)?;
         let mut uploaded = 0;
         // Publish a renamed (or new) device even when there are no usage records to upload.
         let mut publish_name = !first.devices.iter().any(|d| {
@@ -1617,15 +1616,8 @@ impl Engine {
         }
         let mut downloaded = first.changes.len();
         loop {
-            cursor = self.lock()?.meta::<i64>("download_cursor")?.unwrap_or(0);
-            let response: ChangesResponse = client
-                .get(format!("{base}/v1/changes"))
-                .query(&[("after", cursor), ("limit", 500), ("protocolVersion", 4)])
-                .query(&[("recordCapabilities", sync::RECORD_CAPABILITIES)])
-                .bearer_auth(&config.server_token)
-                .send()?
-                .error_for_status()?
-                .json()?;
+            let cursor = self.lock()?.meta::<i64>("download_cursor")?.unwrap_or(0);
+            let response = fetch_changes(cursor)?;
             anyhow::ensure!(
                 response.server_instance_id == first.server_instance_id,
                 "Server changed during download; retry"

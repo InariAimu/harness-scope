@@ -450,7 +450,34 @@ async fn v4_engines_sync_timing_updates_and_reset_remote_timing_without_losing_l
     let server = Arc::new(Engine::open(&dir.path().join("server.db")).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = server_router(server.clone(), TOKEN.into()).unwrap();
+    let fail_baseline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail = fail_baseline.clone();
+    let service =
+        server_router(server.clone(), TOKEN.into())
+            .unwrap()
+            .layer(axum::middleware::from_fn(
+                move |req: Request<Body>, next: axum::middleware::Next| {
+                    let unavailable = fail.load(std::sync::atomic::Ordering::SeqCst)
+                        && req.uri().path() == "/v1/changes"
+                        && req
+                            .uri()
+                            .query()
+                            .unwrap_or_default()
+                            .split('&')
+                            .any(|p| p == "after=0");
+                    async move {
+                        if unavailable {
+                            return axum::response::IntoResponse::into_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+    let router = axum::Router::new()
+        .nest("/harness-scope", service.clone())
+        .merge(service);
     let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut clients = Vec::new();
     for index in 0..2 {
@@ -507,15 +534,39 @@ async fn v4_engines_sync_timing_updates_and_reset_remote_timing_without_losing_l
             .unwrap();
         assert_eq!(sync_state(), before);
     }
-    // A second client with an empty outbox must not requeue acknowledged records.
+    // An alias of the same database preserves the saved cursor, peer timings and outbox.
+    let alias = format!("http://{address}/harness-scope/");
+    clients[0]
+        .execute(
+            "patch_config",
+            json!({"patch":{"serverUrl":alias,"serverToken":"wrong-token"}}),
+        )
+        .unwrap();
+    assert_eq!(sync_state(), before);
+    let denied = clients[0].clone();
+    tokio::task::spawn_blocking(move || {
+        assert!(denied.sync().unwrap_err().to_string().contains("401"));
+    })
+    .await
+    .unwrap();
+    assert_eq!(sync_state(), before);
+    clients[0]
+        .execute("patch_config", json!({"patch":{"serverToken":TOKEN}}))
+        .unwrap();
     clients[1]
-        .execute("patch_config", json!({"patch":{"allowHttp":true}}))
+        .execute(
+            "patch_config",
+            json!({"patch":{"serverUrl":alias,"serverToken":""}}),
+        )
         .unwrap();
     assert_eq!(clients[1].lock().unwrap().pending_count().unwrap(), 0);
     let run = clients.clone();
     tokio::task::spawn_blocking(move || {
-        run[0].sync().unwrap();
-        run[1].sync().unwrap();
+        let idle = run[1].sync().unwrap();
+        assert_eq!(idle["uploaded"], 0);
+        assert_eq!(idle["downloaded"], 0);
+        assert_eq!(run[0].sync().unwrap()["uploaded"], 1);
+        assert_eq!(run[1].sync().unwrap()["downloaded"], 1);
     })
     .await
     .unwrap();
@@ -534,6 +585,23 @@ async fn v4_engines_sync_timing_updates_and_reset_remote_timing_without_losing_l
             .unwrap();
         s.set_meta("server_instance_id", &"replacement-v4").unwrap();
     }
+    let before_replacement = sync_state();
+    // One device switches URLs again while the other stays at the same address.
+    clients[0]
+        .execute(
+            "patch_config",
+            json!({"patch":{"serverUrl":format!("http://{address}")}}),
+        )
+        .unwrap();
+    fail_baseline.store(true, std::sync::atomic::Ordering::SeqCst);
+    let interrupted = clients[0].clone();
+    tokio::task::spawn_blocking(move || {
+        assert!(interrupted.sync().unwrap_err().to_string().contains("503"));
+    })
+    .await
+    .unwrap();
+    assert_eq!(sync_state(), before_replacement);
+    fail_baseline.store(false, std::sync::atomic::Ordering::SeqCst);
     let run = clients.clone();
     tokio::task::spawn_blocking(move || {
         run[0].sync().unwrap();
