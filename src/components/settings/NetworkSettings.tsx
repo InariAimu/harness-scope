@@ -58,6 +58,7 @@ export function NetworkSettings() {
     sync: l("多设备同步", "Device sync"), modelsDev: "models.dev",
     deepseek: l("DeepSeek 余额", "DeepSeek balance"), opencodeGo: l("OpenCode Go 额度", "OpenCode Go quota"),
     codex: l("Codex 额度查询", "Codex quota query"),
+    google: l("Google（agy）额度查询", "Google (agy) quota query"),
   };
   return <section className="scope-card space-y-5">
     <h2 className="font-semibold">{l("网络", "Network")}</h2>
@@ -105,8 +106,8 @@ export function NetworkSettings() {
         </div>)}
       </dl>
       <p className="mt-3 text-caption text-fg-3">{l(
-        "Codex 额度查询也使用此设置。外部浏览器打开的网页使用浏览器自身的网络设置。",
-        "Codex quota queries also use these settings. Pages opened in an external browser use that browser's network settings.",
+        "Codex 和 Google（agy）的手动及自动额度查询均使用此设置。外部浏览器打开的网页使用浏览器自身的网络设置。",
+        "Manual and automatic quota queries for Codex and Google (agy) use these settings. Pages opened in an external browser use that browser's network settings.",
       )}</p>
     </div>
   </section>;

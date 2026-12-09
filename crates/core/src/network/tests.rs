@@ -184,6 +184,9 @@ fn saved_settings_are_device_local_persist_and_reject_invalid_updates() {
         )
         .unwrap();
     assert_eq!(view["settings"]["proxyUrl"], "http://127.0.0.1:7890/");
+    assert!(view["routes"].as_array().unwrap().contains(&json!({
+        "id": "google", "configured": true, "invalid": false, "proxy": "http://127.0.0.1:7890/"
+    })));
     for route in view["routes"]
         .as_array()
         .unwrap()
@@ -233,6 +236,34 @@ fn saved_settings_are_device_local_persist_and_reject_invalid_updates() {
         engine.execute("network_settings", json!({})).unwrap()["settings"],
         view["settings"]
     );
+}
+
+#[test]
+fn system_helper_respects_google_bypass_independently_of_other_services() {
+    let matcher = Matcher::builder()
+        .https("http://127.0.0.1:19876")
+        .no(GOOGLE_QUOTA_HOST)
+        .build();
+    let mut child = Command::new("unused-helper");
+    configure_system_command(
+        &mut child,
+        &[GOOGLE_QUOTA_HOST, "oauth2.googleapis.com"],
+        matcher,
+    )
+    .unwrap();
+    let env = child
+        .get_envs()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().to_ascii_uppercase(),
+                value.unwrap().to_string_lossy(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(env["HTTPS_PROXY"], "http://127.0.0.1:19876/");
+    assert!(env["NO_PROXY"]
+        .split(',')
+        .any(|entry| entry == GOOGLE_QUOTA_HOST));
 }
 
 #[test]

@@ -10,6 +10,8 @@ use std::{io::Read, process::Command, time::Duration};
 const META: &str = "network_settings";
 const LOOPBACK: &str = "localhost,127.0.0.0/8,::1";
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+const CODEX_QUOTA_HOST: &str = "chatgpt.com";
+pub(crate) const GOOGLE_QUOTA_HOST: &str = "daily-cloudcode-pa.googleapis.com";
 
 #[cfg(test)]
 mod tests;
@@ -96,31 +98,21 @@ impl Settings {
         Ok(matcher.intercept(&uri).map(|proxy| proxy.uri().to_string()))
     }
 
-    /// Configure only this helper's environment; never change the user's global proxy.
+    /// Apply the device policy to the Codex quota helper.
     pub fn configure_command(&self, command: &mut Command) -> Result<()> {
+        self.configure_quota_command(command, &[CODEX_QUOTA_HOST])
+    }
+
+    pub(crate) fn configure_quota_command(
+        &self,
+        command: &mut Command,
+        hosts: &[&str],
+    ) -> Result<()> {
         let mut settings = self.clone();
         settings.validate()?;
         match settings.mode {
             Mode::System => {
-                // Older Codex builds may only read environment proxies. Bridge the
-                // Windows manual proxy for quota requests when no env proxy is set.
-                for (scheme, key) in [("http", "HTTP_PROXY"), ("https", "HTTPS_PROXY")] {
-                    let inherited = [
-                        key.to_owned(),
-                        key.to_ascii_lowercase(),
-                        "ALL_PROXY".into(),
-                        "all_proxy".into(),
-                    ]
-                    .iter()
-                    .any(|key| std::env::var(key).is_ok_and(|v| !v.is_empty()));
-                    if !inherited {
-                        if let Some(proxy) = settings.route(&format!("{scheme}://chatgpt.com/"))? {
-                            command
-                                .env(key, &proxy)
-                                .env(key.to_ascii_lowercase(), proxy);
-                        }
-                    }
-                }
+                configure_system_command(command, hosts, Matcher::from_system())?;
             }
             Mode::Manual | Mode::Direct => {
                 for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
@@ -141,6 +133,53 @@ impl Settings {
     }
 }
 
+// CLI helpers read proxy variables. Project the OS proxy and its host exceptions
+// into their environment as well, including for Go clients that ignore ALL_PROXY.
+fn configure_system_command(command: &mut Command, hosts: &[&str], matcher: Matcher) -> Result<()> {
+    let mut schemes = [("http", "HTTP_PROXY", None), ("https", "HTTPS_PROXY", None)];
+    let mut bypass = Vec::new();
+    for host in hosts {
+        let mut proxied = false;
+        for (scheme, _, first) in &mut schemes {
+            let target = format!("{scheme}://{host}/").parse()?;
+            if let Some(proxy) = matcher.intercept(&target) {
+                first.get_or_insert(proxy);
+                proxied = true;
+            }
+        }
+        if !proxied {
+            bypass.push(*host);
+        }
+    }
+    for (_, key, proxy) in schemes {
+        if let Some(proxy) = proxy {
+            let address = if proxy.basic_auth().is_some() || proxy.raw_auth().is_some() {
+                proxy_env(key).or_else(|| proxy_env("ALL_PROXY"))
+            } else {
+                None
+            }
+            .unwrap_or_else(|| proxy.uri().to_string());
+            command
+                .env(key, &address)
+                .env(key.to_ascii_lowercase(), address);
+        }
+    }
+    if !bypass.is_empty() {
+        let inherited = proxy_env("NO_PROXY");
+        bypass.extend(inherited.as_deref());
+        let bypass = bypass.join(",");
+        command.env("NO_PROXY", &bypass).env("no_proxy", bypass);
+    }
+    Ok(())
+}
+
+fn proxy_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .or_else(|_| std::env::var(key.to_ascii_lowercase()))
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
 fn view(engine: &Engine, settings: Settings) -> Result<Value> {
     let config = engine.read_lock()?.config()?;
     let targets = [
@@ -148,7 +187,8 @@ fn view(engine: &Engine, settings: Settings) -> Result<Value> {
         ("modelsDev", MODELS_DEV_URL),
         ("deepseek", "https://api.deepseek.com/user/balance"),
         ("opencodeGo", "https://opencode.ai/inference/go/v1/usage"),
-        ("codex", "https://chatgpt.com/"),
+        ("codex", &format!("https://{CODEX_QUOTA_HOST}/")),
+        ("google", &format!("https://{GOOGLE_QUOTA_HOST}/")),
     ];
     let routes: Vec<Value> = targets
         .into_iter()

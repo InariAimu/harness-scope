@@ -1,4 +1,5 @@
 use super::Link;
+use crate::network::{Settings, GOOGLE_QUOTA_HOST};
 use anyhow::{ensure, Context, Result};
 use chrono::DateTime;
 use serde_json::{json, Value};
@@ -28,9 +29,9 @@ pub(super) fn linked(links: &[Link]) -> bool {
         .any(|link| link.harness == "antigravity" && link.provider == "antigravity (Session)")
 }
 
-pub(super) fn fetch() -> Result<Value> {
+pub(super) fn fetch(network: &Settings) -> Result<Value> {
     let binary = find_binary().context("Antigravity CLI executable not found")?;
-    let version = output(&binary, &["--version"], Duration::from_secs(5))?;
+    let version = output(&binary, &["--version"], Duration::from_secs(5), network)?;
     ensure!(
         version_tuple(std::str::from_utf8(&version)?).is_some_and(|v| v >= [1, 1, 11]),
         "Antigravity CLI 1.1.11 or later is required"
@@ -48,7 +49,7 @@ pub(super) fn fetch() -> Result<Value> {
         "--log-file",
         if cfg!(windows) { "NUL" } else { "/dev/null" },
     ];
-    parse_report(&output(&binary, &args, Duration::from_secs(23))?)
+    parse_report(&output(&binary, &args, Duration::from_secs(23), network)?)
 }
 
 fn find_binary() -> Option<PathBuf> {
@@ -76,9 +77,21 @@ fn version_tuple(output: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-fn output(binary: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
+fn output(binary: &Path, args: &[&str], timeout: Duration, network: &Settings) -> Result<Vec<u8>> {
     const LIMIT: u64 = 256 * 1024;
     let mut command = Command::new(binary);
+    // /usage can also refresh the login and contact auxiliary Google services.
+    network.configure_quota_command(
+        &mut command,
+        &[
+            GOOGLE_QUOTA_HOST,
+            "aicode.googleapis.com",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+            "lh3.googleusercontent.com",
+            "play.googleapis.com",
+        ],
+    )?;
     command
         .args(args)
         .current_dir(std::env::temp_dir())
@@ -203,6 +216,34 @@ fn parse_report(bytes: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_subprocess_receives_the_selected_network_mode() {
+        use crate::network::Mode;
+        #[cfg(windows)]
+        let (shell, proxy, bypass) = (
+            Path::new("cmd.exe"),
+            ["/d", "/c", "echo %HTTPS_PROXY%"].as_slice(),
+            ["/d", "/c", "echo %NO_PROXY%"].as_slice(),
+        );
+        #[cfg(not(windows))]
+        let (shell, proxy, bypass) = (
+            Path::new("/bin/sh"),
+            ["-c", r#"printf %s "$HTTPS_PROXY""#].as_slice(),
+            ["-c", r#"printf %s "$NO_PROXY""#].as_slice(),
+        );
+        for (mode, args, expected) in [
+            (Mode::Manual, proxy, "http://127.0.0.1:19876/"),
+            (Mode::Direct, bypass, "*"),
+        ] {
+            let network = Settings {
+                mode,
+                proxy_url: "http://127.0.0.1:19876".into(),
+            };
+            let bytes = output(shell, args, Duration::from_secs(5), &network).unwrap();
+            assert_eq!(std::str::from_utf8(&bytes).unwrap().trim(), expected);
+        }
+    }
 
     #[test]
     fn report_preserves_groups_and_missing_reset_without_retaining_raw_output() {

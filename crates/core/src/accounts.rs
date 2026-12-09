@@ -660,10 +660,10 @@ fn refresh_with(
     }
 }
 fn fetch(engine: &Engine, provider: &str, key: &str) -> Result<Value> {
-    if provider == "google" {
-        return antigravity::fetch();
-    }
     let network = crate::network::load(&*engine.read_lock()?)?;
+    if provider == "google" {
+        return antigravity::fetch(&network);
+    }
     if custom::is_provider(provider) {
         let (settings, secret): (custom::Settings, String) = serde_json::from_str(key)?;
         return custom::request(&settings, &secret, &network);
