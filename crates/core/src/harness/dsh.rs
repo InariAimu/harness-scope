@@ -208,6 +208,109 @@ fn reported_usage(event: &Value) -> Option<&Value> {
         .map(|row| &row["chunk"]["usage"])
 }
 
+fn tool_text(tool: &Value) -> String {
+    let name = tool["name"].as_str().unwrap_or("tool");
+    let description = tool["description"].as_str().unwrap_or("");
+    let parameters = tool.get("parameters").unwrap_or(&Value::Null);
+    let mut text = format!("## Tool: {name}");
+    if !description.trim().is_empty() {
+        text.push_str("\n\n");
+        text.push_str(description);
+    }
+    let schema = serde_json::to_string_pretty(parameters).unwrap_or_default();
+    if schema != "null" && !schema.is_empty() {
+        text.push_str("\n\nParameters:\n```json\n");
+        text.push_str(&schema);
+        text.push_str("\n```");
+    }
+    text
+}
+
+fn message_text(message: &Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// v4 records the rendered system prompt as surface node 0. v0 keeps it in the
+/// first request header, which also owns the tool schemas. Return the message
+/// and the index of the native system event already folded into it.
+fn initialization(events: &[Value]) -> (Option<Value>, Option<usize>) {
+    let first_user = events
+        .iter()
+        .position(|event| event["type"] == "user/message")
+        .unwrap_or(events.len());
+    let prompt = events
+        .iter()
+        .take(first_user)
+        .enumerate()
+        .find_map(|(index, event)| {
+            if event["type"] != "system/message" {
+                return None;
+            }
+            let message = &event["data"]["message"];
+            let message = if message.is_object() {
+                message
+            } else {
+                &event["data"]
+            };
+            let text = message_text(message);
+            (!text.trim().is_empty()).then_some((index, event, text))
+        });
+    let header = events
+        .iter()
+        .find(|event| event["type"] == "request/header" && event["data"]["reason"] == "initial")
+        .or_else(|| {
+            events
+                .iter()
+                .find(|event| event["type"] == "request/header")
+        });
+    let mut blocks = Vec::new();
+    let mut at = None;
+    let mut skip = None;
+    if let Some((index, event, text)) = prompt {
+        blocks.push(json!({"type":"text","text":text}));
+        at = event["time"].as_i64();
+        skip = Some(index);
+    } else if let Some(header) = header {
+        if let Some(system) = header["data"]["header"]["system"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            blocks.push(json!({"type":"text","text":system}));
+            at = header["time"].as_i64();
+        }
+    }
+    if let Some(header) = header {
+        if at.is_none() {
+            at = header["time"].as_i64();
+        }
+        for tool in header["data"]["header"]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let text = tool_text(tool);
+            if !text.trim().is_empty() {
+                blocks.push(json!({"type":"text","text":text}));
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return (None, None);
+    }
+    (
+        Some(
+            json!({"id":"dsh:initialization","role":"system","injected":false,"ts":at,"content":"","blocks":blocks}),
+        ),
+        skip,
+    )
+}
+
 fn usage_id(event: &Value, session: &str) -> Result<(String, String)> {
     if event["type"] == "assistant/attempt" {
         let seq = event["seq"]
@@ -543,14 +646,19 @@ impl HarnessAdapter for Dsh {
     }
 
     fn messages(&self, events: &[Value]) -> Vec<Value> {
-        let mut out = Vec::new();
-        for event in events {
-            if event["surfaceOp"].is_object() {
+        let (initialization, skip) = initialization(events);
+        let mut out = initialization.into_iter().collect::<Vec<_>>();
+        for (index, event) in events.iter().enumerate() {
+            if Some(index) == skip || event["surfaceOp"].is_object() {
                 continue;
             }
             let d = &event["data"];
             let (role, message) = match event["type"].as_str() {
                 Some("user/message") if event["surfaceOp"] == "append" => ("user", d),
+                Some("system/message") => {
+                    let message = &d["message"];
+                    ("system", if message.is_object() { message } else { d })
+                }
                 Some("assistant/message") => ("assistant", &d["message"]),
                 Some("tool/result") => ("tool", &d["message"]),
                 _ => continue,
