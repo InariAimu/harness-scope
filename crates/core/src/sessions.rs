@@ -88,11 +88,17 @@ impl Transcript {
                     let Some(text) = block[field].as_str() else {
                         continue;
                     };
-                    let preview: String = text.chars().take(limit).collect();
-                    if preview.len() == text.len() {
-                        continue;
+                    let total = text.chars().count();
+                    let original = (total > limit).then(|| text.to_owned());
+                    // 思考正文只下发预览时，字数仍按全文统计（预览长度不能代表全文）。
+                    if field == "text" {
+                        block["totalLen"] = json!(total);
                     }
-                    full.insert((mi, bi, field.to_owned()), text.to_owned());
+                    let Some(original) = original else {
+                        continue;
+                    };
+                    let preview: String = original.chars().take(limit).collect();
+                    full.insert((mi, bi, field.to_owned()), original);
                     block[field] = json!(preview);
                     block[reference] = json!({"kind":"session_block","sessionId":session,"message":mi,"block":bi,"field":field,"fingerprint":fingerprint});
                     if field == "preview" {
@@ -291,5 +297,40 @@ impl ReaderCache {
             cached: false,
             parse_ms: started.elapsed().as_millis(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_preview_keeps_the_full_character_count() {
+        let text = "思".repeat(1200);
+        let transcript = Transcript::new(
+            vec![json!({"role":"assistant","blocks":[{"type":"thinking","text":text}]})],
+            "fingerprint".into(),
+            Some("session"),
+        );
+        let block = &transcript.messages[0]["blocks"][0];
+        assert_eq!(block["text"].as_str().unwrap().chars().count(), 400);
+        assert_eq!(block["totalLen"], 1200);
+        assert_eq!(block["full"]["kind"], "session_block");
+        let restored = transcript.restored();
+        assert_eq!(restored[0]["blocks"][0]["text"], text);
+        assert_eq!(restored[0]["blocks"][0]["totalLen"], 1200);
+    }
+
+    #[test]
+    fn short_thinking_text_is_not_truncated() {
+        let transcript = Transcript::new(
+            vec![json!({"role":"assistant","blocks":[{"type":"thinking","text":"短思考"}]})],
+            "fingerprint".into(),
+            None,
+        );
+        let block = &transcript.messages[0]["blocks"][0];
+        assert_eq!(block["text"], "短思考");
+        assert_eq!(block["totalLen"], 3);
+        assert!(block.get("full").is_none());
     }
 }

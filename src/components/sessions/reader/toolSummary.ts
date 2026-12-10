@@ -389,7 +389,7 @@ export interface ThinkingSummary {
 }
 
 export const summarizeThinking = (block: ThinkingBlock): ThinkingSummary => ({
-  chars: block.text.length,
+  chars: block.totalLen ?? block.text.length,
   partial: Boolean(block.full),
   durationMs: block.durationMs,
   summary: block.summary,
