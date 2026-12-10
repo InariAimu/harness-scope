@@ -104,6 +104,8 @@ export interface ThinkingBlock {
   type: "thinking";
   /** 可见正文的预览；可能为空（加密/只有签名） */
   text: string;
+  /** 正文总字数；有 full 时 text 只是预览，用它显示完整字数 */
+  totalLen?: number;
   summary?: string;
   redacted?: boolean;
   durationMs?: number;
