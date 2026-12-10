@@ -323,12 +323,16 @@ impl HarnessAdapter for OpenCode {
         {
             let d = &e["data"];
             let role = d["role"].as_str().unwrap_or_default();
-            if !["user", "assistant"].contains(&role) {
+            if !["user", "assistant", "system"].contains(&role) {
                 continue;
             }
             let mut blocks = Vec::new();
-            if let Some(text) = d["text"].as_str() {
+            if let Some(text) = d["text"].as_str().filter(|s| !s.is_empty()) {
                 blocks.push(json!({"type":"text","text":text}));
+            } else if role == "system" {
+                if let Some(text) = d["description"].as_str().filter(|s| !s.is_empty()) {
+                    blocks.push(json!({"type":"text","text":text}));
+                }
             }
             let parts: Vec<&Value> = if let Some(content) = d["content"].as_array() {
                 content.iter().collect()
@@ -391,6 +395,92 @@ impl HarnessAdapter for OpenCode {
         }
         messages
     }
+}
+
+fn instruction_text(key: &str, value: &Value) -> String {
+    let body = match (key, value) {
+        ("core/instructions", Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                Some(format!(
+                    "# {}\n\n{}",
+                    item["path"].as_str()?,
+                    item["content"].as_str()?
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        (_, Value::String(text)) => text.clone(),
+        _ => serde_json::to_string_pretty(value).unwrap_or_default(),
+    };
+    if body.trim().is_empty() {
+        String::new()
+    } else {
+        format!("## {key}\n\n{body}")
+    }
+}
+
+/// OpenCode stores the live instruction parts separately from the transcript.
+/// `initial_values` is the snapshot taken before the first turn; later changes
+/// appear as native system messages and must not be folded into this snapshot.
+fn instruction_event(conn: &Connection, session: &str) -> Result<Option<Value>> {
+    let row = conn
+        .query_row(
+            "SELECT s.initial_values,s.current_values,v.time_created FROM instruction_state s JOIN session_v2 v ON v.id=s.session_id WHERE s.session_id=?1",
+            [session],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((initial, current, created)) = row else {
+        return Ok(None);
+    };
+    let values = serde_json::from_str::<Value>(&initial)
+        .ok()
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        .or_else(|| serde_json::from_str::<Value>(&current).ok());
+    let mut blocks = Vec::new();
+    for (key, hash) in values
+        .as_ref()
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let Some(hash) = hash.as_str() else { continue };
+        let Some(raw) = conn
+            .query_row(
+                "SELECT value FROM instruction_blob WHERE hash=?1",
+                [hash],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let value = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
+        let text = instruction_text(key, &value);
+        if !text.is_empty() {
+            blocks.push(json!({"type":"text","text":text}));
+        }
+    }
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "kind":"message",
+        "id":format!("opencode:initialization:{session}"),
+        "sessionId":session,
+        "data":{
+            "role":"system",
+            "time":{"created":created},
+            "content":blocks
+        }
+    })))
 }
 
 fn read_events(
@@ -561,6 +651,27 @@ fn read_events(
                     }
             }
         }
+    }
+    if !metadata_only
+        && !usage_only
+        && table_exists(&tx, "instruction_state")?
+        && table_exists(&tx, "instruction_blob")?
+    {
+        let ids = match session {
+            Some(id) => vec![id.to_owned()],
+            None => tx
+                .prepare("SELECT session_id FROM instruction_state ORDER BY session_id")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let mut initialization = Vec::new();
+        for id in ids {
+            if let Some(event) = instruction_event(&tx, &id)? {
+                initialization.push(event);
+            }
+        }
+        initialization.append(&mut events);
+        events = initialization;
     }
     tx.commit()?;
     let fingerprint = files::hash(&serde_json::to_vec(&events)?);
