@@ -76,6 +76,40 @@ fn timestamp(metadata: &Message<'_>) -> Result<Option<i64>> {
         .map(|_| seconds))
 }
 
+/// The native system prompt is recorded once per trajectory in the request
+/// metadata, usually on the last generation. Native sections preserve the
+/// prompt's own tags (`<identity>`, `<user_rules>`, …); fall back to the flat
+/// prompt when the sections are absent or do not reconstruct it exactly.
+fn initialization(chat: &Message<'_>) -> Option<Value> {
+    let prompt = chat.text(1).ok().unwrap_or_default();
+    let mut blocks = Vec::new();
+    let mut joined = String::new();
+    if let Ok(sections) = chat.messages(16) {
+        for section in sections {
+            let Ok(text) = section.text(2) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str(text);
+            blocks.push(json!({"type":"text","text":text}));
+        }
+    }
+    if blocks.is_empty() {
+        if prompt.is_empty() {
+            return None;
+        }
+        blocks.push(json!({"type":"text","text":prompt}));
+    } else if !prompt.is_empty() && joined != prompt {
+        blocks = vec![json!({"type":"text","text":prompt})];
+    }
+    Some(json!({"id":"antigravity:initialization","role":"system","content":"","blocks":blocks}))
+}
+
 fn read(
     path: &Path,
     usage_only: bool,
@@ -133,13 +167,25 @@ fn read(
         }
     }
     let mut usage = Vec::new();
+    let mut system_prompt = None;
     if !metadata_only {
         let mut stmt = tx.prepare("SELECT idx,data FROM gen_metadata ORDER BY idx")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
             let (idx, raw) = row?;
             match generation(idx, &raw, &steps, session) {
-                Ok(Some(v)) => usage.push(v),
-                Ok(None) => {}
+                Ok((Some(v), prompt)) => {
+                    usage.push(v);
+                    // The request that carries the prompt is the trajectory's
+                    // initialization, not a dialogue step.
+                    if let Some(prompt) = prompt {
+                        system_prompt = Some(prompt);
+                    }
+                }
+                Ok((None, prompt)) => {
+                    if let Some(prompt) = prompt {
+                        system_prompt = Some(prompt);
+                    }
+                }
                 Err(error) => {
                     errors.push(format!("Antigravity: deferred generation {idx}: {error}"))
                 }
@@ -148,6 +194,10 @@ fn read(
     }
     let mut value = json!({"sessionId":session,"usage":usage});
     if !usage_only {
+        if let Some(mut prompt) = system_prompt {
+            prompt["ts"] = json!(times.iter().min().map(|n| n * 1000));
+            messages.insert(0, prompt);
+        }
         value["createdAt"] = json!(times.iter().min().map(|n| n * 1000));
         value["lastActiveAt"] = json!(times.iter().max().map(|n| n * 1000));
         value["messages"] = json!(messages);
@@ -162,13 +212,14 @@ fn generation(
     raw: &[u8],
     steps: &BTreeMap<i64, Vec<u8>>,
     session: &str,
-) -> Result<Option<Value>> {
+) -> Result<(Option<Value>, Option<Value>)> {
     let generator = Message::parse(raw)?;
     if generator.has(7) {
-        return Ok(None);
+        return Ok((None, None));
     } // Explicitly injected, not an API call.
     ensure!(generator.has(1), "No native chat model metadata");
     let chat = generator.message(1)?;
+    let prompt = initialization(&chat);
     ensure!(chat.has(4), "Generation has no reported usage yet");
     let usage = chat.message(4)?;
     // Proto3 omits known zero scalar fields. An absent usage MESSAGE, unlike
@@ -211,8 +262,11 @@ fn generation(
         .find(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("generation-{idx}"));
-    Ok(Some(
-        json!({"id":native,"originSession":origin.as_deref().unwrap_or(session),"model":model,"at":at,"input":usage.number(2)?,"output":usage.number(3)?,"cacheWrite":usage.number(4)?,"cacheRead":usage.number(5)?,"reasoning":usage.number(9)?,"timing":native_timing(&chat)}),
+    Ok((
+        Some(
+            json!({"id":native,"originSession":origin.as_deref().unwrap_or(session),"model":model,"at":at,"input":usage.number(2)?,"output":usage.number(3)?,"cacheWrite":usage.number(4)?,"cacheRead":usage.number(5)?,"reasoning":usage.number(9)?,"timing":native_timing(&chat)}),
+        ),
+        prompt,
     ))
 }
 

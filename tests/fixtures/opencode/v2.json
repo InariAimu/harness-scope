@@ -5,7 +5,16 @@
   ],
   "messages": [
     {"id":"msg_user","sessionId":"ses_fixture","type":"user","data":{"text":"Synthetic prompt","time":{"created":1792112400000}}},
+    {"id":"msg_system","sessionId":"ses_fixture","type":"system","data":{"time":{"created":1792112400500},"text":"Synthetic instruction update","description":"Instructions updated: core/date"}},
     {"id":"msg_answer","sessionId":"ses_fixture","type":"assistant","data":{"model":{"id":"deepseek-flash","providerID":"deepseek"},"time":{"created":1792112401000,"completed":1792112402000},"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":60,"write":10}},"cost":0.00012345,"finish":"stop","content":[{"type":"reasoning","text":"Synthetic reasoning"},{"type":"tool","id":"call_fixture","name":"shell","state":{"status":"completed","input":{"command":"echo synthetic"},"content":[{"type":"text","text":"synthetic"}]}},{"type":"text","text":"Synthetic answer"}]}},
     {"id":"msg_free","sessionId":"ses_second","type":"assistant","data":{"model":{"id":"free-model","providerID":"synthetic"},"time":{"created":1792112403000,"completed":1792112404000},"tokens":{"input":30,"output":4,"reasoning":1,"cache":{"read":0,"write":0}},"cost":0,"finish":"stop","content":[{"type":"text","text":"Second synthetic answer"}]}}
+  ],
+  "instructionBlobs": [
+    {"hash":"blob-env","value":"<env>\n  Working directory: /synthetic/project\n</env>"},
+    {"hash":"blob-rules","value":[{"path":"/synthetic/project/AGENTS.md","content":"Synthetic repository rules"}]},
+    {"hash":"blob-date","value":"Mon Nov 24 2026"}
+  ],
+  "instructionStates": [
+    {"sessionId":"ses_fixture","initialValues":{"core/environment":"blob-env","core/instructions":"blob-rules","core/date":"blob-date"},"currentValues":{"core/environment":"blob-env","core/instructions":"blob-rules","core/date":"blob-date"}}
   ]
 }

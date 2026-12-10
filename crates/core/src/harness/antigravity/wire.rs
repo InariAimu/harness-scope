@@ -102,6 +102,16 @@ impl<'a> Message<'a> {
     pub(super) fn message(&self, number: u32) -> Result<Message<'a>> {
         Self::parse(self.bytes(number)?)
     }
+    pub(super) fn messages(&self, number: u32) -> Result<Vec<Message<'a>>> {
+        self.0
+            .iter()
+            .filter(|(n, _)| *n == number)
+            .map(|(_, field)| match field {
+                Field::Bytes(bytes) => Self::parse(bytes),
+                _ => anyhow::bail!("Unexpected protobuf message type"),
+            })
+            .collect()
+    }
     pub(super) fn numbers(&self, number: u32) -> Result<Vec<u64>> {
         let mut out = Vec::new();
         for (_, field) in self.0.iter().filter(|(n, _)| *n == number) {
@@ -142,5 +152,15 @@ mod tests {
                 .unwrap(),
             vec![1, 128]
         );
+    }
+
+    #[test]
+    fn reads_repeated_submessages_in_order_and_rejects_scalars() {
+        let message = Message::parse(&[18, 2, 8, 1, 18, 2, 8, 2]).unwrap();
+        let nested = message.messages(2).unwrap();
+        assert_eq!(nested.len(), 2);
+        assert_eq!(nested[0].number(1).unwrap(), 1);
+        assert_eq!(nested[1].number(1).unwrap(), 2);
+        assert!(Message::parse(&[8, 1]).unwrap().messages(1).is_err());
     }
 }

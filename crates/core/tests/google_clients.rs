@@ -84,7 +84,26 @@ fn generation_with_durations(
     let mut chat = [
         bytes(4, &usage),
         text(22, model),
-        text(1, "Private Antigravity system prompt"),
+        text(
+            1,
+            "Private Antigravity system prompt\nPrivate Antigravity user rules",
+        ),
+        bytes(
+            16,
+            &[
+                text(1, "Identity"),
+                text(2, "Private Antigravity system prompt"),
+            ]
+            .concat(),
+        ),
+        bytes(
+            16,
+            &[
+                text(1, "user_rules"),
+                text(2, "Private Antigravity user rules"),
+            ]
+            .concat(),
+        ),
     ]
     .concat();
     if let Some(first) = first {
@@ -304,9 +323,19 @@ fn antigravity_reads_one_generation_not_duplicate_step_usage_and_supports_wal() 
     let cache = serde_json::to_string(&Antigravity.read_usage_source(&path).unwrap().0).unwrap();
     assert!(!cache.contains("Private") && !cache.contains("private-file"));
     let messages = Antigravity.read_messages(&path, None).unwrap();
-    assert_eq!(messages.len(), 3);
-    assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[1]["blocks"][0]["type"], "thinking");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["blocks"][0]["type"], "text");
+    assert_eq!(
+        messages[0]["blocks"][0]["text"],
+        "Private Antigravity system prompt"
+    );
+    assert_eq!(
+        messages[0]["blocks"][1]["text"],
+        "Private Antigravity user rules"
+    );
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[2]["blocks"][0]["type"], "thinking");
     let gen = generation("gemini-2.5-pro", "native-request-2");
     writer
         .execute("INSERT INTO gen_metadata(idx,data) VALUES(1,?1)", [gen])
@@ -786,13 +815,19 @@ fn inspect_local_antigravity_read_only() {
     let mut count = 0;
     let mut total = 0;
     let mut timed = 0;
+    let mut initialized = 0;
     for path in Antigravity.discover(Path::new(&root)).unwrap() {
         let (values, _, errors, complete) = Antigravity.read_usage_source(&path).unwrap();
         let p = Antigravity
             .parse(&path, &values, &TimelineIndex::new())
             .unwrap();
-        assert!(complete, "{errors:?}");
-        assert!(p.complete, "{:?}", p.diagnostics);
+        assert!(complete, "{}: {errors:?}", path.display());
+        assert!(p.complete, "{}: {:?}", path.display(), p.diagnostics);
+        let usage = serde_json::to_string(&values).unwrap().to_lowercase();
+        assert!(
+            !usage.contains("<identity>") && !usage.contains("<user_rules>"),
+            "System prompt leaked into the usage projection"
+        );
         count += p.usage.len();
         total += p.usage.iter().map(|u| u.tokens.total()).sum::<u64>();
         timed += p
@@ -805,9 +840,14 @@ fn inspect_local_antigravity_read_only() {
             })
             .count();
         assert!(!Antigravity.read_metadata(&path).unwrap().is_empty());
-        assert!(!Antigravity.read_messages(&path, None).unwrap().is_empty());
+        let messages = Antigravity.read_messages(&path, None).unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["blocks"]
+            .as_array()
+            .is_some_and(|blocks| !blocks.is_empty()));
+        initialized += 1;
     }
-    println!("Antigravity native read-only validation: {count} generations, {total} tokens, {timed} with native TTFT and streaming duration");
+    println!("Antigravity native read-only validation: {initialized} initialized, {count} generations, {total} tokens, {timed} with native TTFT and streaming duration");
     assert!(count > 0);
     assert!(timed > 0);
 }
@@ -824,7 +864,7 @@ fn antigravity_wal_updates_cached_transcript_and_metadata() {
     configure(&engine, vec![("antigravity", &path)]);
     let args = json!({"providerId":"antigravity","sourcePath":path,"sessionId":"review-session"});
     let first = engine.execute("session_transcript", args.clone()).unwrap();
-    assert_eq!(first["header"]["total"], 3);
+    assert_eq!(first["header"]["total"], 4);
     assert_eq!(
         engine.sessions().unwrap()[0].last_active_at,
         Some(1795050001000)
@@ -834,9 +874,9 @@ fn antigravity_wal_updates_cached_transcript_and_metadata() {
         engine.sessions().unwrap()[0].last_active_at,
         Some(1795050010000)
     );
-    assert_eq!(Antigravity.read_messages(&path, None).unwrap().len(), 4);
+    assert_eq!(Antigravity.read_messages(&path, None).unwrap().len(), 5);
     let fresh = engine.execute("session_transcript", args).unwrap();
-    assert_eq!(fresh["header"]["total"], 4);
+    assert_eq!(fresh["header"]["total"], 5);
 }
 
 #[test]

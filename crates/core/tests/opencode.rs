@@ -20,7 +20,9 @@ fn seed(path: &Path, fixture: &str) -> Connection {
     let v2 = f["messages"][0]["type"].is_string();
     if v2 {
         c.execute_batch("CREATE TABLE IF NOT EXISTS session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,data TEXT,seq INTEGER);
-            CREATE TABLE IF NOT EXISTS session_v2(id TEXT PRIMARY KEY,title TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);").unwrap();
+            CREATE TABLE IF NOT EXISTS session_v2(id TEXT PRIMARY KEY,title TEXT,directory TEXT,time_created INTEGER,time_updated INTEGER);
+            CREATE TABLE IF NOT EXISTS instruction_blob(hash TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE IF NOT EXISTS instruction_state(session_id TEXT PRIMARY KEY,epoch_start INTEGER NOT NULL,through_seq INTEGER NOT NULL,initial_values TEXT NOT NULL,current_values TEXT NOT NULL);").unwrap();
     }
     for s in f["sessions"].as_array().unwrap() {
         let table = if v2 { "session_v2" } else { "session" };
@@ -77,6 +79,26 @@ fn seed(path: &Path, fixture: &str) -> Connection {
             .unwrap();
         }
     }
+    if v2 {
+        for blob in f["instructionBlobs"].as_array().into_iter().flatten() {
+            c.execute(
+                "INSERT INTO instruction_blob VALUES(?1,?2)",
+                params![blob["hash"].as_str(), blob["value"].to_string()],
+            )
+            .unwrap();
+        }
+        for state in f["instructionStates"].as_array().into_iter().flatten() {
+            c.execute(
+                "INSERT INTO instruction_state VALUES(?1,0,0,?2,?3)",
+                params![
+                    state["sessionId"].as_str(),
+                    state["initialValues"].to_string(),
+                    state["currentValues"].to_string()
+                ],
+            )
+            .unwrap();
+        }
+    }
     c
 }
 
@@ -126,6 +148,41 @@ fn v1_wal_usage_and_tools_are_read_without_mutating_source() {
     assert_eq!(messages[1]["blocks"][2]["preview"], "synthetic");
     assert_eq!(messages[1]["meta"]["outputTokens"], 25);
     assert_eq!(c.total_changes(), before);
+}
+
+#[test]
+fn v2_initial_instructions_and_system_notices_stay_out_of_usage_projection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("opencode.db");
+    let _c = seed(&path, V2);
+    let (events, _, errors, complete) = OpenCode.read_source(&path).unwrap();
+    assert!(complete && errors.is_empty());
+    let messages = OpenCode.messages_for_session(&events, Some("ses_fixture"));
+    assert_eq!(messages[0]["role"], "system");
+    let initial = messages[0]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(initial.contains("## core/environment"));
+    assert!(initial.contains("Working directory: /synthetic/project"));
+    assert!(initial.contains("# /synthetic/project/AGENTS.md"));
+    assert!(initial.contains("Synthetic repository rules"));
+    assert!(messages
+        .iter()
+        .any(|m| m["role"] == "system" && m["id"] == "msg_system"));
+    assert!(messages.iter().all(
+        |m| m["id"] != "msg_system" || m["blocks"][0]["text"] == "Synthetic instruction update"
+    ));
+
+    let projected = OpenCode.read_usage_source(&path).unwrap().0;
+    let usage = serde_json::to_string(&projected).unwrap();
+    for private in ["Synthetic repository rules", "Synthetic instruction update"] {
+        assert!(!usage.contains(private));
+    }
+    assert!(OpenCode.messages_for_session(&events, Some("ses_second"))[0]["role"] == "assistant");
 }
 
 #[test]
@@ -279,8 +336,14 @@ fn v1_to_v2_keeps_ids_and_deduplicates_migrated_sessions() {
     assert!(sessions.iter().all(|s| !s.can_delete));
     let args = json!({"providerId":"opencode","sourcePath":path,"sessionId":"ses_fixture"});
     let transcript = e.execute("session_messages", args.clone()).unwrap();
-    assert_eq!(transcript[1]["blocks"][1]["rawName"], "shell");
-    assert_eq!(transcript[1]["blocks"][2]["preview"], "synthetic");
+    let answer = transcript
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert_eq!(answer["blocks"][1]["rawName"], "shell");
+    assert_eq!(answer["blocks"][2]["preview"], "synthetic");
     assert_eq!(
         e.execute(
             "session_messages",
@@ -316,7 +379,13 @@ fn incomplete_and_invalid_rows_preserve_usage_and_completed_corrections_update_r
     assert!(report.deferred_files > 0 && !report.errors.is_empty());
     assert_eq!(e.lock().unwrap().records("local").unwrap().len(), 2);
     let f: Value = serde_json::from_str(V2).unwrap();
-    let mut d = f["messages"][1]["data"].clone();
+    let mut d = f["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "msg_answer")
+        .unwrap()["data"]
+        .clone();
     d["time"]["completed"] = Value::Null;
     c.execute(
         "UPDATE session_message SET data=?1 WHERE id='msg_answer'",

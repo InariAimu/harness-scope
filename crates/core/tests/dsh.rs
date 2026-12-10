@@ -89,7 +89,9 @@ fn app_rc2_native_v4_shape_counts_settlement_once_and_hides_runtime_context() {
     );
     assert_eq!(result.usage[0].timing.as_ref().unwrap().duration_ms, 2000);
     let messages = Dsh.messages(&rows);
-    assert_eq!(messages.len(), 3);
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["blocks"][0]["text"], "Synthetic system prompt");
     assert_eq!(
         messages
             .iter()
@@ -97,7 +99,33 @@ fn app_rc2_native_v4_shape_counts_settlement_once_and_hides_runtime_context() {
             .count(),
         1
     );
-    assert_eq!(messages[2]["blocks"][1]["text"], "Synthetic App reply");
+    assert_eq!(messages[3]["blocks"][1]["text"], "Synthetic App reply");
+}
+
+#[test]
+fn request_header_initialization_projects_system_prompt_and_tool_schemas() {
+    let mut rows = events();
+    rows.insert(
+        1,
+        json!({"type":"request/header","seq":0,"time":1792112400000_i64,"data":{"reason":"initial","header":{"config":{"provider":"synthetic","model":"deepseek-v4-flash"},"system":"Synthetic header system prompt","tools":[{"name":"read_file","description":"Read a synthetic file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]}}}),
+    );
+    rows.push(json!({"type":"system/message","seq":99,"time":1792112407000_i64,"surfaceOp":"append","data":{"id":"system-update","role":"system","content":[{"type":"text","text":"Synthetic instruction update"}]}}));
+    let messages = Dsh.messages(&rows);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(
+        messages[0]["blocks"][0]["text"],
+        "Synthetic header system prompt"
+    );
+    assert!(messages[0]["blocks"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("## Tool: read_file"));
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["role"] == "system"
+                && m["blocks"][0]["text"] == "Synthetic instruction update")
+    );
 }
 
 #[test]
