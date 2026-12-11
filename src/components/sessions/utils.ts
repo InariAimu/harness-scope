@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { createElement } from "react";
 import type { AppId } from "@/lib/api";
-import type { SessionMeta } from "@/types";
+import type { SessionKind, SessionMeta } from "@/types";
 
 export const UNKNOWN_PROJECT_DIR_KEY = "__unknown_project_dir__";
 
@@ -65,6 +65,74 @@ export interface SessionTimeGroup {
 
 export const getSessionKey = (session: SessionMeta) =>
   `${session.providerId}:${session.sessionId}:${session.sourcePath ?? ""}`;
+
+/** 会话在父子关系里的稳定标识：同一应用内 sessionId 唯一。 */
+export const getSessionLineageKey = (session: SessionMeta) =>
+  `${session.providerId}:${session.sessionId}`;
+
+/** 会话类型；旧后端没有 sessionKind 时按父会话和 guardian 标签推断。 */
+export const getSessionKind = (session: SessionMeta): SessionKind => {
+  if (session.sessionKind) return session.sessionKind;
+  if (session.subagentName === "guardian") return "review";
+  return session.parentSessionId?.trim() ? "subagent" : "root";
+};
+
+export const isSubagentSession = (session: SessionMeta) =>
+  getSessionKind(session) === "subagent";
+
+export const isReviewSession = (session: SessionMeta) =>
+  getSessionKind(session) === "review";
+
+/** 子代理在 UI 上的名字：原生 agent 名 → 标题 → ID 前缀。 */
+export const getSubagentLabel = (session: SessionMeta) =>
+  session.subagentName?.trim() ||
+  session.title?.trim() ||
+  session.sessionId.slice(0, 8);
+
+export interface SessionLineage {
+  /** 没有父会话（或父会话不在当前列表里）的会话。 */
+  roots: SessionMeta[];
+  /** 直接子会话；键为 getSessionLineageKey(parent)。 */
+  children: Map<string, SessionMeta[]>;
+  /** 全部后代（递归），按列表原顺序。 */
+  descendants: (session: SessionMeta) => SessionMeta[];
+}
+
+/** 把平铺会话列表按 parentSessionId 组装成会话树。 */
+export function buildSessionLineage(sessions: SessionMeta[]): SessionLineage {
+  const keys = new Set(sessions.map(getSessionLineageKey));
+  const children = new Map<string, SessionMeta[]>();
+  const roots: SessionMeta[] = [];
+  for (const session of sessions) {
+    const parent = session.parentSessionId?.trim();
+    const parentKey = parent
+      ? `${session.providerId}:${parent}`
+      : undefined;
+    if (parentKey && parentKey !== getSessionLineageKey(session) && keys.has(parentKey)) {
+      const entries = children.get(parentKey);
+      if (entries) entries.push(session);
+      else children.set(parentKey, [session]);
+    } else {
+      roots.push(session);
+    }
+  }
+  const descendants = (session: SessionMeta) => {
+    const result: SessionMeta[] = [];
+    const seen = new Set<string>();
+    const walk = (key: string) => {
+      for (const child of children.get(key) ?? []) {
+        const childKey = getSessionLineageKey(child);
+        if (seen.has(childKey)) continue;
+        seen.add(childKey);
+        result.push(child);
+        walk(childKey);
+      }
+    };
+    walk(getSessionLineageKey(session));
+    return result;
+  };
+  return { roots, children, descendants };
+}
 
 export const getSessionTime = (session: SessionMeta) =>
   session.lastActiveAt ?? session.createdAt ?? 0;

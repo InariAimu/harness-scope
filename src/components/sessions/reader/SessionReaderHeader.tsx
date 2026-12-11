@@ -52,6 +52,8 @@ import {
   canDeleteSession,
   formatClock,
   formatShortDateTime,
+  getSessionLineageKey,
+  getSubagentLabel,
   isSessionAppId,
 } from "../utils";
 import { useReaderT } from "./i18n";
@@ -472,6 +474,11 @@ export interface FindState {
 
 export interface SessionReaderToolbarProps {
   session: SessionMeta;
+  /** 关联的子代理 / 审核会话 ID，用量统计一并汇总 */
+  childSessionIds?: string[];
+  /** 可从父会话打开的子代理 */
+  subagents?: SessionMeta[];
+  onOpenSubagent?: (session: SessionMeta) => void;
   failed: boolean;
   /** 轮次索引（提问目录、次数统计） */
   turnIndex: TurnIndex[];
@@ -508,7 +515,13 @@ const Sep = () => (
  * 这个会话的总 Token 和 API 价花费，口径同用量统计（会话日志导入的用量）。
  * 没导入过（扫描关着、超过 30 天被汇总、应用没有用量来源）时不显示。
  */
-function SessionUsageSummary({ session }: { session: SessionMeta }) {
+function SessionUsageSummary({
+  session,
+  childSessionIds = [],
+}: {
+  session: SessionMeta;
+  childSessionIds?: string[];
+}) {
   const tokens = useUsageNumberFormat();
   const { t, i18n } = useTranslation();
   const { costMoney, usdHint } = useMoneyFormat();
@@ -516,6 +529,7 @@ function SessionUsageSummary({ session }: { session: SessionMeta }) {
   const { data } = useSessionUsageSummary(
     session.providerId,
     session.sessionId,
+    childSessionIds,
   );
   if (!data || data.totalRequests === 0) return null;
 
@@ -551,6 +565,9 @@ function SessionUsageSummary({ session }: { session: SessionMeta }) {
 
 export const SessionReaderToolbar = memo(function SessionReaderToolbar({
   session,
+  childSessionIds = [],
+  subagents = [],
+  onOpenSubagent,
   failed,
   turnIndex,
   messageCount,
@@ -651,7 +668,39 @@ export const SessionReaderToolbar = memo(function SessionReaderToolbar({
               </span>
             </>
           )}
-          <SessionUsageSummary session={session} />
+          <SessionUsageSummary
+            session={session}
+            childSessionIds={childSessionIds}
+          />
+          {subagents.length > 0 && onOpenSubagent && (
+            <>
+              <Sep />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-control px-1.5 py-0.5 text-caption text-action-text transition-colors hover:bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {rt("subagentList", { count: subagents.length })}
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="start"
+                  className="w-[240px] rounded-panel p-1 shadow-v7-md"
+                >
+                  {subagents.map((child) => (
+                    <DropdownMenuItem
+                      key={getSessionLineageKey(child)}
+                      className={sessionMenuItemClass}
+                      onSelect={() => onOpenSubagent(child)}
+                    >
+                      {getSubagentLabel(child)}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </>
+          )}
         </div>
 
         {!failed && (

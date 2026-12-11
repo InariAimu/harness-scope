@@ -1,7 +1,7 @@
 use super::files;
 use crate::model::Session;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 pub fn session(harness: &str, path: &Path, lines: &[Value]) -> Option<Session> {
     let meta = lines.iter().find(|v| v["type"] == "session_meta");
@@ -73,6 +73,9 @@ pub fn session(harness: &str, path: &Path, lines: &[Value]) -> Option<Session> {
         source_path: Some(path.to_string_lossy().into()),
         resume_command: resume,
         can_delete: true,
+        parent_session_id: None,
+        subagent_name: None,
+        session_kind: crate::model::SessionKind::Root,
     })
 }
 pub(super) fn call(id: &str, name: &str, input: &Value) -> Value {
@@ -152,6 +155,23 @@ pub fn claude(lines: &[Value]) -> Vec<Value> {
     out
 }
 pub fn codex(lines: &[Value]) -> Vec<Value> {
+    // Guardian review turns carry the parent turn that triggered the audit.
+    let review_parents: HashMap<&str, &str> = lines
+        .iter()
+        .filter_map(|v| {
+            if v["type"] != "event_msg" || v["payload"]["type"] != "task_started" {
+                return None;
+            }
+            let attr = &v["payload"]["turn_attribution"];
+            if attr["turn_trigger"].as_str() != Some("guardian_review") {
+                return None;
+            }
+            Some((
+                v["payload"]["turn_id"].as_str()?,
+                attr["parent_turn_id"].as_str()?,
+            ))
+        })
+        .collect();
     let mut out = Vec::new();
     for (i, v) in lines.iter().enumerate() {
         if v["type"] != "response_item" {
@@ -187,7 +207,17 @@ pub fn codex(lines: &[Value]) -> Vec<Value> {
             ),
             _ => continue,
         };
-        out.push(json!({"role":role,"content":files::text(&p["content"]),"id":format!("item-{i}"),"ts":files::timestamp(&v["timestamp"]).map(|t|t*1000),"blocks":blocks}));
+        let turn_id = p
+            .pointer("/internal_chat_message_metadata_passthrough/turn_id")
+            .and_then(Value::as_str);
+        let mut message = json!({"role":role,"content":files::text(&p["content"]),"id":format!("item-{i}"),"ts":files::timestamp(&v["timestamp"]).map(|t|t*1000),"blocks":blocks});
+        if let Some(turn_id) = turn_id {
+            message["turnId"] = json!(turn_id);
+        }
+        if let Some(parent_turn_id) = turn_id.and_then(|id| review_parents.get(id)) {
+            message["parentTurnId"] = json!(parent_turn_id);
+        }
+        out.push(message);
     }
     out
 }

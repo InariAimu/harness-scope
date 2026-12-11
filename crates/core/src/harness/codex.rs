@@ -1,5 +1,5 @@
 use super::{files, transcript, Descriptor, HarnessAdapter, ParseResult, TimelineIndex};
-use crate::model::Session;
+use crate::model::{Session, SessionKind};
 use anyhow::Result;
 use serde_json::Value;
 use std::{
@@ -112,6 +112,47 @@ fn parent_id(meta: &Value) -> Option<&str> {
                 .and_then(Value::as_str)
         })
 }
+
+/// Parent that owns this thread independent of history forks. Review and
+/// guardian children set this even when they do not fork the parent rollout.
+fn explicit_parent(meta: &Value) -> Option<&str> {
+    meta["payload"]["parent_thread_id"].as_str().or_else(|| {
+        meta.pointer("/payload/source/subagent/thread_spawn/parent_thread_id")
+            .and_then(Value::as_str)
+    })
+}
+
+/// Native subagent label: `review`, `explore`, a spawned agent role, ...
+fn subagent_label(meta: &Value) -> Option<String> {
+    let subagent = meta.pointer("/payload/source/subagent")?;
+    if let Some(label) = subagent.as_str() {
+        return Some(label.to_owned());
+    }
+    if let Some(label) = subagent["other"].as_str() {
+        return Some(label.to_owned());
+    }
+    if subagent.get("thread_spawn").is_some() {
+        return subagent["thread_spawn"]["agent_role"]
+            .as_str()
+            .or_else(|| subagent["thread_spawn"]["agent_type"].as_str())
+            .or_else(|| subagent["thread_spawn"]["agent_nickname"].as_str())
+            .map(str::to_owned)
+            .or_else(|| Some("subagent".to_owned()));
+    }
+    Some("subagent".to_owned())
+}
+
+/// Codex's guardian thread audits approval requests. It is not a subagent the
+/// user can enter; its verdicts are matched back to the reviewed commands.
+fn is_guardian_review(meta: &Value) -> bool {
+    meta["payload"]["thread_source"].as_str() == Some("guardian_review")
+        || meta
+            .pointer("/payload/source/subagent")
+            .is_some_and(|subagent| {
+                subagent.as_str() == Some("guardian")
+                    || subagent["other"].as_str() == Some("guardian")
+            })
+}
 impl HarnessAdapter for Codex {
     fn context_id(&self, events: &[Value]) -> Option<String> {
         session_id(events).map(|id| format!("codex:{id}"))
@@ -161,6 +202,40 @@ impl HarnessAdapter for Codex {
     fn read_metadata(&self, path: &Path) -> Result<Vec<Session>> {
         let lines = files::metadata_lines(path)?;
         let mut sessions = self.sessions(path, &lines);
+        if let Some(meta) = lines.iter().find(|line| line["type"] == "session_meta") {
+            let review = is_guardian_review(meta);
+            let label = if review { None } else { subagent_label(meta) };
+            let parent = if review {
+                // Reviews are always owned by the thread whose action they audit.
+                explicit_parent(meta)
+                    .or_else(|| meta["payload"]["forked_from_id"].as_str())
+                    .map(str::to_owned)
+            } else {
+                explicit_parent(meta).map(str::to_owned).or_else(|| {
+                    label
+                        .as_ref()
+                        .and_then(|_| meta["payload"]["forked_from_id"].as_str())
+                        .map(str::to_owned)
+                })
+            };
+            let label = if review {
+                None
+            } else {
+                label.or_else(|| parent.as_ref().map(|_| "subagent".to_owned()))
+            };
+            let kind = if review {
+                SessionKind::Review
+            } else if label.is_some() {
+                SessionKind::Subagent
+            } else {
+                SessionKind::Root
+            };
+            for session in &mut sessions {
+                session.parent_session_id = parent.clone();
+                session.subagent_name = label.clone();
+                session.session_kind = kind;
+            }
+        }
         if let Some(modified) = std::fs::metadata(path)?
             .modified()
             .ok()

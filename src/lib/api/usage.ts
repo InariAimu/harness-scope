@@ -59,8 +59,17 @@ export const usageApi = {
     query<PaginatedLogs>("logs", { ...f, filters: f, page, pageSize }),
   getRequestDetail: (requestId: string) =>
     query<RequestLog>("detail", { requestId }),
-  getSessionUsageSummary: (appType: string, sessionId: string) =>
-    query<UsageSummary>("summary", { scope: "local", appType, sessionId }),
+  getSessionUsageSummary: (
+    appType: string,
+    sessionId: string,
+    sessionIds?: string[],
+  ) =>
+    query<UsageSummary>("summary", {
+      scope: "local",
+      appType,
+      sessionId: sessionIds?.length ? undefined : sessionId,
+      sessionIds,
+    }),
   getSessionUsageLastSync: () => command<number | null>("last_scan"),
   syncSessionUsage: () => command<SessionSyncResult>("scan"),
   rebuildCodexUsage: () => command<SessionSyncResult>("rescan"),

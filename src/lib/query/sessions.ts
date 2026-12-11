@@ -1,7 +1,9 @@
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo } from "react";
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { sessionsApi } from "@/lib/api/sessions";
 import type {
   SessionMessage,
+  SessionMeta,
   ContentRef,
   ImageRef,
   TranscriptChunk,
@@ -66,6 +68,45 @@ export function useSessionTranscript(
     progress: { loaded: q.data?.messages.length ?? 0, total: q.data?.header?.total ?? null },
   };
 }
+
+/** 一次加载一组关联会话（子代理 / guardian 审核），供阅读页解析。 */
+export function useSessionTranscripts(sessions: SessionMeta[]) {
+  const queries = useQueries({
+    queries: sessions.map((session) => ({
+      queryKey: ["session", session.providerId, session.sourcePath, session.sessionId],
+      queryFn: ({ signal }: { signal?: AbortSignal }) =>
+        loadTranscript(
+          session.providerId,
+          session.sourcePath!,
+          session.sessionId,
+          () => {},
+          signal,
+        ),
+      enabled: !!session.sourcePath,
+      staleTime: 30000,
+    })),
+  });
+  const signature = queries
+    .map(
+      (query) =>
+        `${query.dataUpdatedAt}:${query.data?.messages.length ?? 0}:${query.data?.done ?? false}`,
+    )
+    .join("|");
+  // Keep the merged input stable so turns are not rebuilt on every render.
+  const messages = useMemo(
+    () => queries.map((query) => query.data?.messages ?? []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [signature],
+  );
+  return {
+    messages,
+    isLoading: queries.some((query) => query.isLoading),
+    isError: queries.some((query) => query.isError),
+    refetch: () =>
+      Promise.all(queries.map((query) => query.refetch())),
+  };
+}
+
 export function useBlockContent(
   providerId?: string, sourcePath?: string, reference?: ContentRef,
   options: { enabled?: boolean } = {},
