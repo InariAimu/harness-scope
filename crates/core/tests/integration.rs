@@ -569,6 +569,9 @@ fn a_new_sqlite_harness_needs_no_storage_or_protocol_changes() {
                     source_path: Some(path.to_string_lossy().into()),
                     resume_command: None,
                     can_delete: false,
+                    parent_session_id: None,
+                    subagent_name: None,
+                    session_kind: harness_scope_core::model::SessionKind::Root,
                 })
                 .collect()
         }

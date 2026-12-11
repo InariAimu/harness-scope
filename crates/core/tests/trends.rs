@@ -16,7 +16,7 @@ fn engine(dir: &std::path::Path, zone: &str) -> Engine {
     }
     e
 }
-fn add(e: &Engine, id: &str, at: i64, harness: &str) {
+fn add_session(e: &Engine, id: &str, at: i64, harness: &str, session: &str) {
     let s = e.lock().unwrap();
     s.upsert(
         UsageRecord {
@@ -29,7 +29,7 @@ fn add(e: &Engine, id: &str, at: i64, harness: &str) {
             revision: 1,
             harness: harness.into(),
             parser_version: "test".into(),
-            session_id: Some("session".into()),
+            session_id: Some(session.into()),
             native_event_id: Some(id.into()),
             occurred_at: at,
             model: "fixture".into(),
@@ -56,6 +56,9 @@ fn add(e: &Engine, id: &str, at: i64, harness: &str) {
         "synthetic",
     )
     .unwrap();
+}
+fn add(e: &Engine, id: &str, at: i64, harness: &str) {
+    add_session(e, id, at, harness, "session");
 }
 fn query(e: &Engine, kind: &str, start: i64, end: i64, harness: &str) -> Value {
     e.execute(
@@ -133,6 +136,32 @@ fn check_totals(rows: &[Value], summary: &Value) {
             .parse::<rust_decimal::Decimal>()
             .unwrap()
     );
+}
+
+#[test]
+fn session_ids_filter_aggregates_parent_and_subagent_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), "Asia/Shanghai");
+    let start = ts("2026-10-22T00:00:00+08:00");
+    let end = start + 86400;
+    add_session(&e, "parent", start, "codex", "parent");
+    add_session(&e, "child", start + 1, "codex", "child");
+    add_session(&e, "other", start + 2, "codex", "other");
+    let summary = e
+        .execute(
+            "usage_query",
+            json!({
+                "kind": "summary",
+                "scope": "local",
+                "startDate": start,
+                "endDate": end,
+                "appType": "codex",
+                "sessionIds": ["parent", "child"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(summary["totalRequests"], 2);
+    assert_eq!(summary["realTotalTokens"], 38);
 }
 
 #[test]

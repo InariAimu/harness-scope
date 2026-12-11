@@ -1,7 +1,7 @@
 //! Regression contracts for CC Switch rollout accounting and our sync migration.
 use harness_scope_core::{
     harness::{codex::Codex, HarnessAdapter, TimelineIndex},
-    model::{Cost, ParsedUsage, PushRequest, Source, UsageRecord},
+    model::{Cost, ParsedUsage, PushRequest, SessionKind, Source, UsageRecord},
     store::Store,
     sync, Engine,
 };
@@ -124,6 +124,86 @@ fn separate_rollouts_union_and_compressed_moves_survive_restart_and_truncation()
     assert_eq!(e.lock().unwrap().records("local").unwrap(), before);
     assert_eq!(e.lock().unwrap().pending_count().unwrap(), 0);
 }
+#[test]
+fn metadata_links_subagent_rollouts_to_their_parent_thread() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let review = dir.path().join("review.jsonl");
+    let mut review_meta = meta(CHILD);
+    review_meta["payload"]["source"] = json!({"subagent":"review"});
+    review_meta["payload"]["parent_thread_id"] = json!(THREAD);
+    write(&review, &[review_meta]);
+    let rows = Codex.read_metadata(&review).unwrap();
+    assert_eq!(rows[0].parent_session_id.as_deref(), Some(THREAD));
+    assert_eq!(rows[0].subagent_name.as_deref(), Some("review"));
+    assert_eq!(rows[0].session_kind, SessionKind::Subagent);
+
+    let guardian = dir.path().join("guardian.jsonl");
+    let mut guardian_meta = meta(CHILD);
+    guardian_meta["payload"]["source"] = json!({"subagent":{"other":"guardian"}});
+    guardian_meta["payload"]["parent_thread_id"] = json!(THREAD);
+    write(&guardian, &[guardian_meta]);
+    let rows = Codex.read_metadata(&guardian).unwrap();
+    assert_eq!(rows[0].parent_session_id.as_deref(), Some(THREAD));
+    assert_eq!(rows[0].subagent_name, None);
+    assert_eq!(rows[0].session_kind, SessionKind::Review);
+
+    // The native thread source is authoritative even without the source label.
+    let source = dir.path().join("guardian_source.jsonl");
+    let mut source_meta = meta(CHILD);
+    source_meta["payload"]["thread_source"] = json!("guardian_review");
+    source_meta["payload"]["parent_thread_id"] = json!(THREAD);
+    write(&source, &[source_meta]);
+    let rows = Codex.read_metadata(&source).unwrap();
+    assert_eq!(rows[0].session_kind, SessionKind::Review);
+
+    let spawn = dir.path().join("spawn.jsonl");
+    let mut spawn_meta = meta(CHILD);
+    spawn_meta["payload"]["source"] = json!({"subagent":{"thread_spawn":{
+        "parent_thread_id":THREAD,"depth":1,"agent_role":"explore"
+    }}});
+    write(&spawn, &[spawn_meta]);
+    let rows = Codex.read_metadata(&spawn).unwrap();
+    assert_eq!(rows[0].parent_session_id.as_deref(), Some(THREAD));
+    assert_eq!(rows[0].subagent_name.as_deref(), Some("explore"));
+    assert_eq!(rows[0].session_kind, SessionKind::Subagent);
+
+    // A plain history fork is still a root conversation, not a subagent.
+    let fork = dir.path().join("fork.jsonl");
+    let mut fork_meta = meta(CHILD);
+    fork_meta["payload"]["forked_from_id"] = json!(THREAD);
+    write(&fork, &[fork_meta]);
+    let rows = Codex.read_metadata(&fork).unwrap();
+    assert_eq!(rows[0].parent_session_id, None);
+    assert_eq!(rows[0].subagent_name, None);
+    assert_eq!(rows[0].session_kind, SessionKind::Root);
+}
+
+#[test]
+fn guardian_transcript_keeps_native_turn_and_parent_turn_ids() {
+    let lines = vec![
+        json!({"type":"event_msg","payload":{
+            "type":"task_started","turn_id":"guardian-turn",
+            "turn_attribution":{"turn_trigger":"guardian_review","parent_turn_id":"parent-turn"}
+        }}),
+        json!({"type":"response_item","payload":{
+            "type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Planned action JSON: {}"}],
+            "internal_chat_message_metadata_passthrough":{"turn_id":"guardian-turn"}
+        }}),
+        json!({"type":"response_item","payload":{
+            "type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"{\"outcome\":\"allow\"}"}],
+            "internal_chat_message_metadata_passthrough":{"turn_id":"guardian-turn"}
+        }}),
+    ];
+    let messages = Codex.messages(&lines);
+    assert_eq!(messages[0]["turnId"], "guardian-turn");
+    assert_eq!(messages[0]["parentTurnId"], "parent-turn");
+    assert_eq!(messages[1]["turnId"], "guardian-turn");
+    assert_eq!(messages[1]["parentTurnId"], "parent-turn");
+}
+
 #[test]
 fn compressed_only_sources_bootstrap_once_then_skip_routine_force_refresh() {
     let (_dir, e, root) = setup();

@@ -306,6 +306,9 @@ impl HarnessAdapter for OpenCode {
                     source_path: Some(path.to_string_lossy().into()),
                     resume_command: safe.then(|| format!("opencode --session {id}")),
                     can_delete: false,
+                    parent_session_id: None,
+                    subagent_name: None,
+                    session_kind: crate::model::SessionKind::Root,
                 })
             })
             .collect()

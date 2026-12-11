@@ -15,7 +15,13 @@ import { Button } from "@/components/ui/button";
 import { SearchField } from "@/components/ui/search-field";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { toast } from "@/lib/toast";
-import { getSessionKey } from "@/components/sessions/utils";
+import {
+  getSessionKey,
+  buildSessionLineage,
+  canDeleteSession,
+  isReviewSession,
+  isSubagentSession,
+} from "@/components/sessions/utils";
 import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 
 type SessionListRow =
@@ -34,6 +40,7 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
     staleTime: 30000,
   });
   const [selected, setSelected] = useState<SessionMeta | null>(null);
+  const [readerParent, setReaderParent] = useState<SessionMeta | null>(null);
   const [search, setSearch] = useState("");
   const [app, setApp] = useState("all");
   const [group, setGroup] = useState("project");
@@ -59,15 +66,59 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
       .writeText(s)
       .then(() => toast.success(l("已复制", "Copied")))
       .catch((e) => toast.error(String(e)));
+  const all = useMemo(() => list.data ?? [], [list.data]);
+  const lineage = useMemo(() => buildSessionLineage(all), [all]);
   const rows = useMemo(
-    () => (list.data ?? []).filter(
-      (s) =>
-        (app === "all" || s.providerId === app) &&
-        `${s.title} ${s.summary} ${s.projectDir} ${s.sessionId}`
-          .toLowerCase()
-          .includes(search.toLowerCase()),
-    ),
-    [list.data, app, search],
+    () => {
+      const query = search.trim().toLowerCase();
+      return lineage.roots.filter((s) => {
+        if (app !== "all" && s.providerId !== app) return false;
+        if (isReviewSession(s)) return false;
+        if (!query) return true;
+        return [s, ...lineage.descendants(s)].some((item) =>
+          `${item.title} ${item.summary} ${item.projectDir} ${item.sessionId}`
+            .toLowerCase()
+            .includes(query),
+        );
+      });
+    },
+    [lineage, app, search],
+  );
+  const selectedChildren = useMemo(
+    () => (selected ? lineage.descendants(selected) : []),
+    [lineage, selected],
+  );
+  const selectedSubagents = useMemo(
+    () => selectedChildren.filter(isSubagentSession),
+    [selectedChildren],
+  );
+  const selectedReviews = useMemo(
+    () =>
+      selectedChildren.filter(
+        (child) =>
+          isReviewSession(child) &&
+          child.parentSessionId === selected?.sessionId,
+      ),
+    [selected?.sessionId, selectedChildren],
+  );
+  const openSubagent = (child: SessionMeta) => {
+    setReaderParent(selected);
+    setSelected(child);
+  };
+  const closeReader = () => {
+    if (readerParent) {
+      setSelected(readerParent);
+      setReaderParent(null);
+    } else {
+      setSelected(null);
+    }
+  };
+  const deletingSubagents = useMemo(
+    () =>
+      deleting
+        ? lineage.descendants(deleting).filter(canDeleteSession)
+        : [],
+    [deleting, lineage],
   );
   const index = rows.findIndex(
     (s) =>
@@ -84,7 +135,16 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
         sessionId: deleting.sessionId,
         sourcePath: deleting.sourcePath,
       });
+      for (const child of deletingSubagents) {
+        if (!child.sourcePath) continue;
+        await sessionsApi.delete({
+          providerId: child.providerId,
+          sessionId: child.sessionId,
+          sourcePath: child.sourcePath,
+        });
+      }
       if (selected && getSessionKey(selected) === getSessionKey(deleting)) setSelected(null);
+      setReaderParent(null);
       setDeleting(null);
       await client.invalidateQueries();
       toast.success(
@@ -144,15 +204,23 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
       {selected ? (
         <SessionReader
           session={selected}
+          subagents={selectedSubagents}
+          reviews={selectedReviews}
+          backToParent={
+            readerParent
+              ? readerParent.title || readerParent.sessionId
+              : undefined
+          }
+          onOpenSubagent={openSubagent}
           appName={APP_DISPLAY_NAME[selected.providerId] ?? selected.providerId}
           transcript={transcript}
           listQuery={search}
           launchTerminal={null}
-          hasPrev={index > 0}
-          hasNext={index >= 0 && index < rows.length - 1}
+          hasPrev={!readerParent && index > 0}
+          hasNext={!readerParent && index >= 0 && index < rows.length - 1}
           onPrev={() => setSelected(rows[index - 1])}
           onNext={() => setSelected(rows[index + 1])}
-          onBack={() => setSelected(null)}
+          onBack={closeReader}
           onLaunch={() => copy(selected.resumeCommand || "")}
           onCopy={(text) => copy(text)}
           onOpenTerminalSettings={onSettings}
@@ -261,6 +329,10 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
                       <div className={`h-full overflow-hidden border-x border-border ${row.first ? "rounded-t-panel border-t" : ""} ${row.last ? "rounded-b-panel border-b" : ""}`}>
                         <SessionItem
                           session={s}
+                          subagentCount={
+                            lineage.descendants(s).filter(isSubagentSession)
+                              .length
+                          }
                           showAppIcon
                           showDir={group !== "project"}
                           selectionMode={selection}
@@ -298,10 +370,17 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
       <ConfirmDialog
         isOpen={!!deleting}
         title={l("删除本机会话", "Delete local session")}
-        message={l(
-          "删除原始会话文件；删除前会采集并保存用量，历史统计继续保留。最近仍在写入的会话不能删除。",
-          "Delete the original session file after collecting its usage. Historical usage is retained. Recently active sessions cannot be deleted.",
-        )}
+        message={
+          deletingSubagents.length > 0
+            ? l(
+                `删除原始会话文件及 ${deletingSubagents.length} 个子代理会话文件；删除前会采集并保存用量，历史统计继续保留。最近仍在写入的会话不能删除。`,
+                `Delete the original session file and its ${deletingSubagents.length} subagent session files after collecting their usage. Historical usage is retained. Recently active sessions cannot be deleted.`,
+              )
+            : l(
+                "删除原始会话文件；删除前会采集并保存用量，历史统计继续保留。最近仍在写入的会话不能删除。",
+                "Delete the original session file after collecting its usage. Historical usage is retained. Recently active sessions cannot be deleted.",
+              )
+        }
         pending={busy}
         onCancel={() => setDeleting(null)}
         onConfirm={() => void remove()}
