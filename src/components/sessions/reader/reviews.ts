@@ -11,12 +11,25 @@ export interface SecurityReview {
   sessionId: string;
   /** 触发审核的父会话 turn。 */
   parentTurnId?: string;
+  /** 动作对象自带的工具调用 ID（若有）。 */
+  callId?: string;
+  /** guardian 收到审核请求的时间戳（毫秒），用于和工具执行窗口 `[callTs, resultTs]` 配对。 */
+  requestedAt?: number;
   /** 被审核动作的命令/补丁等文本，用于和父会话工具步骤配对。 */
   signature: string;
+  /** 动作里的辅助上下文（如 justification / cwd），用于并行同名命令消歧。 */
+  contextClues?: string[];
   outcome: ReviewOutcome;
   rationale?: string;
   riskLevel?: string;
   userAuthorization?: string;
+}
+
+export interface ReviewAssignment {
+  /** 工具步骤 ID → 唯一配对上的审核记录 */
+  byStep: Map<string, SecurityReview[]>;
+  /** 无法唯一配对到具体工具步骤的审核记录（展示为「未关联」） */
+  unmatched: SecurityReview[];
 }
 
 const ACTION_MARKER = "Planned action JSON:";
@@ -46,11 +59,45 @@ const parseAction = (text: string): unknown => {
 };
 
 type ActionShape = {
+  call_id?: unknown;
+  callId?: unknown;
+  tool_call_id?: unknown;
+  toolCallId?: unknown;
+  justification?: unknown;
+  cwd?: unknown;
   command?: unknown;
   patch?: unknown;
   chars?: unknown;
   original_command?: unknown;
   arguments?: unknown;
+};
+
+/** 取出动作对象里可靠的工具调用 ID（若有）。 */
+export const reviewCallId = (action: unknown): string | undefined => {
+  if (!action || typeof action !== "object") return undefined;
+  const value = action as ActionShape;
+  for (const candidate of [
+    value.call_id,
+    value.callId,
+    value.tool_call_id,
+    value.toolCallId,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+};
+
+/** 取出动作里的辅助上下文（justification / cwd），用于并行同命令消歧。 */
+const reviewContextClues = (action: unknown): string[] | undefined => {
+  if (!action || typeof action !== "object") return undefined;
+  const value = action as ActionShape;
+  const clues = [value.justification, value.cwd]
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return clues.length > 0 ? clues : undefined;
 };
 
 /** 审核动作的可匹配文本：shell 取实际命令，补丁取补丁正文。 */
@@ -113,7 +160,12 @@ export function parseGuardianReviews(
 ): SecurityReview[] {
   const reviews: SecurityReview[] = [];
   let pending:
-    | { action: unknown; parentTurnId?: string; seq: number }
+    | {
+        action: unknown;
+        parentTurnId?: string;
+        requestedAt?: number;
+        seq: number;
+      }
     | undefined;
   let seq = 0;
   for (const message of messages) {
@@ -121,7 +173,12 @@ export function parseGuardianReviews(
     if (message.role === "user") {
       const action = parseAction(text);
       if (action !== undefined) {
-        pending = { action, parentTurnId: message.parentTurnId, seq: seq++ };
+        pending = {
+          action,
+          parentTurnId: message.parentTurnId,
+          requestedAt: message.ts,
+          seq: seq++,
+        };
       }
       continue;
     }
@@ -138,7 +195,10 @@ export function parseGuardianReviews(
       key: `${session.providerId}:${session.sessionId}:${pending.seq}`,
       sessionId: session.sessionId,
       parentTurnId: pending.parentTurnId ?? message.parentTurnId,
+      callId: reviewCallId(pending.action),
+      requestedAt: pending.requestedAt,
       signature: reviewSignature(pending.action),
+      contextClues: reviewContextClues(pending.action),
       outcome,
       rationale:
         typeof verdict.rationale === "string" ? verdict.rationale : undefined,
@@ -183,73 +243,261 @@ const probeMatchLength = (stepText: string, signature: string) =>
     0,
   );
 
+const contextClueScore = (stepText: string, clues?: string[]) =>
+  clues?.reduce(
+    (sum, clue) => sum + probeMatchLength(stepText, clue),
+    0,
+  ) ?? 0;
+
 const REJECTED = /Rejected\(|unacceptable risk|This action was rejected/i;
+const RUNNING_CELL = /Script running with cell ID\s+([^\s'"]+)/i;
+const WAIT_CELL_ID = /["']?cell_id["']?\s*[:=]\s*["']([^"']+)["']/i;
+
+interface IndexedToolStep {
+  id: string;
+  rawName: string;
+  callId?: string;
+  turnId?: string;
+  callTs?: number;
+  endTs?: number;
+  text: string;
+  rejected: boolean;
+}
+
+export interface AssignReviewsOptions {
+  /** 当前阅读的只是同 sessionId 多段 rollout 中的一段（忽略属于其他分段的审核） */
+  hasSiblingSegments?: boolean;
+}
+
+const narrowByBestScore = (
+  candidates: IndexedToolStep[],
+  scoreOf: (step: IndexedToolStep) => number,
+  requirePositive: boolean,
+): IndexedToolStep[] => {
+  const scored = candidates.map((step) => ({ step, score: scoreOf(step) }));
+  const best = Math.max(0, ...scored.map((entry) => entry.score));
+  if (best === 0) return requirePositive ? [] : candidates;
+  return scored
+    .filter((entry) => entry.score === best)
+    .map((entry) => entry.step);
+};
+
+const narrowByOutcome = (
+  candidates: IndexedToolStep[],
+  outcome: ReviewOutcome,
+): IndexedToolStep[] => {
+  if (candidates.length <= 1) return candidates;
+  if (outcome === "deny") {
+    const rejected = candidates.filter((step) => step.rejected);
+    if (rejected.length > 0) return rejected;
+  } else if (outcome === "allow") {
+    const nonRejected = candidates.filter((step) => !step.rejected);
+    if (nonRejected.length > 0) return nonRejected;
+  }
+  return candidates;
+};
+
+const flattenToolSteps = (turn: SessionTurn): ToolStep[] =>
+  turn.steps.flatMap((step) =>
+    step.kind === "tool"
+      ? [step]
+      : step.kind === "merged"
+        ? step.children
+        : [],
+  );
 
 /**
  * 把审核记录配到父会话的工具步骤：
- * 1. 优先限定在 guardian 记录的父 turn 内；
- * 2. 用被审核命令的前缀匹配调用参数，匹配越长越可信；
- * 3. 拦截结论额外匹配输出里带 `Rejected(...)` 的调用，避免同 turn 内两条
- *    相似命令（例如带不带 `--force` 的清理脚本）配错；
- * 4. 同一个 `exec` 可能包含多条被审核命令，允许一个步骤挂多条审核记录；
- * 5. 匹配不到时按顺序取下一个未配对的步骤。
+ * 1. 有可靠 `callId` 时只按 `callId` 精确配对（找不到或不唯一则记为「未关联」）；
+ * 2. 限定在 guardian 记录的父 turn 内；若父会话已有 turnId 且对应 turn 内无步骤，
+ *    不跨 turn 猜测；
+ * 3. 优先按工具执行时间窗口 `[callTs, resultTs]` 精确框住审核请求时间 `requestedAt`
+ *    （Codex 在工具调用执行并等待审批期间发出审核请求，可覆盖被预览截断的长 `exec` 脚本）；
+ *    若同一毫秒窗口内有多个并行调用，再依次用命令前缀、上下文（justification/cwd）和
+ *    `Rejected(...)` 一致性消歧；
+ * 4. 没有可用时间窗口时退回严格命令前缀匹配（要求真正命中且唯一）；
+ * 5. 只有命中唯一时才挂到对应步骤，其余一律放入 `unmatched` 展示为「未关联」，
+ *    绝不按顺序硬挂到无关命令。
  */
 export function assignReviews(
   turns: SessionTurn[],
   messages: SessionMessage[],
   reviews: SecurityReview[],
-): Map<string, SecurityReview[]> {
+  options: AssignReviewsOptions = {},
+): ReviewAssignment {
   const byStep = new Map<string, SecurityReview[]>();
-  if (reviews.length === 0) return byStep;
-  const steps = turns.flatMap((turn) =>
-    turn.steps
-      .filter(
-        (step): step is ToolStep => step.kind === "tool" && Boolean(step.call),
-      )
-      .map((step) => ({
-        id: step.id,
-        turnId: messages[step.messageIndex]?.turnId,
-        text: normalize(
-          [
-            step.call?.rawName ?? "",
-            step.call?.title ?? "",
-            step.call?.inputPreview ?? "",
-          ].join("\n"),
-        ),
-        resultText: step.result?.preview ?? "",
-        used: false,
-      })),
+  const unmatched: SecurityReview[] = [];
+  if (reviews.length === 0) return { byStep, unmatched };
+  const cellOwners = new Map<string, IndexedToolStep>();
+  const steps: IndexedToolStep[] = turns.flatMap((turn) =>
+    flattenToolSteps(turn)
+      .filter((step) => Boolean(step.call))
+      .map((step) => {
+        const rawName = step.call?.rawName ?? "";
+        const resultPreview = step.result?.preview ?? "";
+        const resultTs =
+          step.resultMessageIndex !== undefined
+            ? messages[step.resultMessageIndex]?.ts
+            : undefined;
+        const indexed: IndexedToolStep = {
+          id: step.id,
+          rawName,
+          callId: step.call?.id?.trim() || undefined,
+          turnId: messages[step.messageIndex]?.turnId,
+          callTs: messages[step.messageIndex]?.ts,
+          endTs: resultTs,
+          text: normalize(
+            [
+              rawName,
+              step.call?.title ?? "",
+              step.call?.inputPreview ?? "",
+            ].join("\n"),
+          ),
+          rejected: REJECTED.test(resultPreview),
+        };
+        if (rawName === "exec") {
+          const running = RUNNING_CELL.exec(resultPreview);
+          if (running?.[1]) {
+            cellOwners.set(running[1], indexed);
+          }
+        } else if (rawName === "wait" && resultTs !== undefined) {
+          const waited = WAIT_CELL_ID.exec(step.call?.inputPreview ?? "");
+          const owner = waited?.[1] ? cellOwners.get(waited[1]) : undefined;
+          if (owner && (owner.endTs === undefined || resultTs > owner.endTs)) {
+            owner.endTs = resultTs;
+          }
+        }
+        return indexed;
+      }),
   );
-  if (steps.length === 0) return byStep;
-  for (const review of reviews) {
-    const inTurn = review.parentTurnId
-      ? steps.filter((step) => step.turnId === review.parentTurnId)
-      : [];
-    const scoped = inTurn.length > 0 ? inTurn : steps;
-    const scored = scoped.map((step) => {
-      const rejected = REJECTED.test(step.resultText);
-      let score = probeMatchLength(step.text, review.signature);
-      if (review.outcome === "deny" && rejected) score += 100_000;
-      if (review.outcome === "allow" && rejected) score -= 100_000;
-      return { step, score };
-    });
-    const positive = scored.filter((entry) => entry.score > 0);
-    const unusedPositive = positive.filter((entry) => !entry.step.used);
-    // A repeated review for the same step shares it instead of stealing another
-    // step with a similar command.
-    const match =
-      (unusedPositive.length > 0 ? unusedPositive : positive).sort(
-        (a, b) => b.score - a.score,
-      )[0]?.step ??
-      scoped.find((step) => !step.used) ??
-      scored[0]?.step;
-    if (!match) continue;
-    match.used = true;
-    const entries = byStep.get(match.id);
-    if (entries) entries.push(review);
-    else byStep.set(match.id, [review]);
+  if (steps.length === 0) {
+    return {
+      byStep,
+      unmatched: options.hasSiblingSegments ? [] : [...reviews],
+    };
   }
-  return byStep;
+  const turnIds = new Set(
+    messages.map((message) => message.turnId).filter(Boolean),
+  );
+  const hasTurnIds = steps.some((step) => Boolean(step.turnId));
+  let segmentStartTs: number | undefined;
+  let segmentEndTs: number | undefined;
+  for (const message of messages) {
+    if (message.ts === undefined) continue;
+    segmentStartTs =
+      segmentStartTs === undefined
+        ? message.ts
+        : Math.min(segmentStartTs, message.ts);
+    segmentEndTs =
+      segmentEndTs === undefined
+        ? message.ts
+        : Math.max(segmentEndTs, message.ts);
+  }
+
+  const belongsToOtherSegment = (review: SecurityReview) => {
+    if (!options.hasSiblingSegments) return false;
+    if (review.parentTurnId && turnIds.size > 0) {
+      return !turnIds.has(review.parentTurnId);
+    }
+    if (
+      review.requestedAt !== undefined &&
+      segmentStartTs !== undefined &&
+      segmentEndTs !== undefined
+    ) {
+      return (
+        review.requestedAt < segmentStartTs || review.requestedAt > segmentEndTs
+      );
+    }
+    return false;
+  };
+
+  const attach = (stepId: string, review: SecurityReview) => {
+    const entries = byStep.get(stepId);
+    if (entries) entries.push(review);
+    else byStep.set(stepId, [review]);
+  };
+
+  for (const review of reviews) {
+    if (review.callId) {
+      let idMatches = steps.filter((step) => step.callId === review.callId);
+      if (idMatches.length > 1 && review.parentTurnId) {
+        const sameTurn = idMatches.filter(
+          (step) => step.turnId === review.parentTurnId,
+        );
+        if (sameTurn.length > 0) idMatches = sameTurn;
+      }
+      if (idMatches.length === 1) attach(idMatches[0].id, review);
+      else if (!belongsToOtherSegment(review)) unmatched.push(review);
+      continue;
+    }
+
+    if (belongsToOtherSegment(review)) continue;
+
+    const scoped =
+      review.parentTurnId && hasTurnIds
+        ? steps.filter((step) => step.turnId === review.parentTurnId)
+        : steps;
+    if (scoped.length === 0) {
+      unmatched.push(review);
+      continue;
+    }
+
+    const allBracketed =
+      review.requestedAt !== undefined
+        ? scoped.filter(
+            (step) =>
+              step.callTs !== undefined &&
+              step.endTs !== undefined &&
+              step.callTs <= review.requestedAt! &&
+              review.requestedAt! <= step.endTs,
+          )
+        : [];
+    // Background `exec` cells run across subsequent `wait` calls; prefer the owning
+    // tool call over `wait` when both cover `requestedAt`.
+    const nonWaitBracketed = allBracketed.filter(
+      (step) => step.rawName !== "wait",
+    );
+    const bracketed =
+      nonWaitBracketed.length > 0 ? nonWaitBracketed : allBracketed;
+
+    let top: IndexedToolStep[];
+    if (bracketed.length > 0) {
+      top = bracketed;
+      if (top.length > 1) {
+        top = narrowByBestScore(
+          top,
+          (step) => probeMatchLength(step.text, review.signature),
+          false,
+        );
+      }
+      if (top.length > 1) {
+        top = narrowByBestScore(
+          top,
+          (step) => contextClueScore(step.text, review.contextClues),
+          false,
+        );
+      }
+      top = narrowByOutcome(top, review.outcome);
+    } else {
+      top = narrowByBestScore(
+        scoped,
+        (step) => probeMatchLength(step.text, review.signature),
+        true,
+      );
+      if (top.length > 1) {
+        top = narrowByBestScore(
+          top,
+          (step) => contextClueScore(step.text, review.contextClues),
+          false,
+        );
+      }
+      top = narrowByOutcome(top, review.outcome);
+    }
+
+    if (top.length === 1) attach(top[0].id, review);
+    else unmatched.push(review);
+  }
+  return { byStep, unmatched };
 }
 
 export interface ReviewSummary {
@@ -276,6 +524,7 @@ export const uniqueReviews = (reviews: SecurityReview[]) => {
       review.rationale ?? "",
       review.riskLevel ?? "",
       review.userAuthorization ?? "",
+      review.callId ?? "",
       review.signature,
     ].join("\u0000");
     if (seen.has(key)) return false;

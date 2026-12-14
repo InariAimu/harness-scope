@@ -24,6 +24,19 @@ const filters = (
   providerName?: string,
   model?: string,
 ) => ({ startDate, endDate, appType, providerName, model });
+export function collectSessionUsageIds(
+  sessionId: string,
+  linkedSessionIds: readonly string[] = [],
+): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const id of [sessionId, ...linkedSessionIds]) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
 export const usageApi = {
   hasUsage: () => query<boolean>("hasUsage"),
   getUsageSummary: (...args: Parameters<typeof filters>) =>
@@ -62,13 +75,12 @@ export const usageApi = {
   getSessionUsageSummary: (
     appType: string,
     sessionId: string,
-    sessionIds?: string[],
+    linkedSessionIds?: string[],
   ) =>
     query<UsageSummary>("summary", {
       scope: "local",
       appType,
-      sessionId: sessionIds?.length ? undefined : sessionId,
-      sessionIds,
+      sessionIds: collectSessionUsageIds(sessionId, linkedSessionIds),
     }),
   getSessionUsageLastSync: () => command<number | null>("last_scan"),
   syncSessionUsage: () => command<SessionSyncResult>("scan"),

@@ -173,7 +173,18 @@ pub fn codex(lines: &[Value]) -> Vec<Value> {
         })
         .collect();
     let mut out = Vec::new();
+    let mut current_turn: Option<&str> = None;
     for (i, v) in lines.iter().enumerate() {
+        if v["type"] == "event_msg" && v["payload"]["type"] == "task_started" {
+            current_turn = v["payload"]["turn_id"].as_str();
+            continue;
+        }
+        if v["type"] == "turn_context" {
+            if let Some(turn_id) = v["payload"]["turn_id"].as_str() {
+                current_turn = Some(turn_id);
+            }
+            continue;
+        }
         if v["type"] != "response_item" {
             continue;
         }
@@ -209,8 +220,9 @@ pub fn codex(lines: &[Value]) -> Vec<Value> {
         };
         let turn_id = p
             .pointer("/internal_chat_message_metadata_passthrough/turn_id")
-            .and_then(Value::as_str);
-        let mut message = json!({"role":role,"content":files::text(&p["content"]),"id":format!("item-{i}"),"ts":files::timestamp(&v["timestamp"]).map(|t|t*1000),"blocks":blocks});
+            .and_then(Value::as_str)
+            .or(current_turn);
+        let mut message = json!({"role":role,"content":files::text(&p["content"]),"id":format!("item-{i}"),"ts":files::timestamp_millis(&v["timestamp"]),"blocks":blocks});
         if let Some(turn_id) = turn_id {
             message["turnId"] = json!(turn_id);
         }

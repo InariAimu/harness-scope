@@ -45,6 +45,7 @@ import {
   SessionReaderToolbar,
 } from "./SessionReaderHeader";
 import { SessionStep } from "./SessionStep";
+import { UnmatchedSecurityReviews } from "./SecurityReview";
 import { SessionTimeline } from "./SessionTimeline";
 import { isFailureStep } from "./toolSummary";
 import { assignReviews, parseGuardianReviews, type SecurityReview } from "./reviews";
@@ -142,6 +143,10 @@ export interface SessionReaderProps {
   subagents?: SessionMeta[];
   /** Codex guardian 审核会话，不当作子代理展示 */
   reviews?: SessionMeta[];
+  /** 汇总页头用量时包含的全部关联会话 ID（含其他分段下的子会话） */
+  usageChildIds?: string[];
+  /** 当前会话是否只是同 sessionId 多段 rollout 中的一段 */
+  hasSiblingSegments?: boolean;
   /** 从父会话进入子代理时显示返回入口 */
   backToParent?: string;
   /** 打开某个子代理的完整会话 */
@@ -172,6 +177,8 @@ export function SessionReader({
   session,
   subagents = [],
   reviews = [],
+  usageChildIds,
+  hasSiblingSegments = false,
   backToParent,
   onOpenSubagent,
   appName,
@@ -262,17 +269,23 @@ export function SessionReader({
   const title = readerTitle(session, turnIndex);
   const childSessionIds = useMemo(
     () =>
+      usageChildIds ??
       [...new Set([...subagents, ...reviews].map((child) => child.sessionId))].sort(),
-    [reviews, subagents],
+    [reviews, subagents, usageChildIds],
   );
   const reviewTranscripts = useSessionTranscripts(reviews);
-  const reviewByStep = useMemo(() => {
-    if (reviews.length === 0) return new Map<string, SecurityReview[]>();
+  const { byStep: reviewByStep, unmatched: unmatchedReviews } = useMemo(() => {
+    if (reviews.length === 0) {
+      return {
+        byStep: new Map<string, SecurityReview[]>(),
+        unmatched: [] as SecurityReview[],
+      };
+    }
     const records = reviews.flatMap((review, index) =>
       parseGuardianReviews(review, reviewTranscripts.messages[index] ?? []),
     );
-    return assignReviews(turns, messages, records);
-  }, [messages, reviewTranscripts.messages, reviews, turns]);
+    return assignReviews(turns, messages, records, { hasSiblingSegments });
+  }, [hasSiblingSegments, messages, reviewTranscripts.messages, reviews, turns]);
   const { byStep: subagentByStep, counts: subagentCountByTurn } = useMemo(
     () => assignSubagents(turns, subagents),
     [subagents, turns],
@@ -486,12 +499,16 @@ export function SessionReader({
   const copyTurn = useCallback(
     async (turnKey: string) => {
       try {
-        const full = await loadAllMessages();
+        const full = await sessionsApi.getMessages(
+          session.providerId,
+          session.sourcePath!,
+          session.sessionId,
+        );
         const turn = buildTurns(selectMessageVersions(full, versionChoices), { style }).find((item) => item.key === turnKey);
         if (turn) onCopy(turnToMarkdown(turn, exportOptions), rt("turnCopied"));
       } catch (error) { toast.error(extractErrorMessage(error)); }
     },
-    [exportOptions, loadAllMessages, onCopy, rt, style, versionChoices],
+    [exportOptions, onCopy, rt, session.providerId, session.sessionId, session.sourcePath, style, versionChoices],
   );
 
   const copyMarkdown = useCallback(async () => {
@@ -499,10 +516,16 @@ export function SessionReader({
       const full = await loadAllMessages();
       onCopy(
         transcriptToMarkdown(title, buildTurns(selectMessageVersions(full, versionChoices), { style }), exportOptions),
-        t("sessionManager.markdownCopied", { defaultValue: "已复制整段对话（Markdown）" }),
+        subagents.length > 0
+          ? t("sessionManager.markdownCopiedWithSubagents", {
+              defaultValue: "已复制整段对话（含子代理，Markdown）",
+            })
+          : t("sessionManager.markdownCopied", {
+              defaultValue: "已复制整段对话（Markdown）",
+            }),
       );
     } catch (error) { toast.error(extractErrorMessage(error)); }
-  }, [exportOptions, loadAllMessages, onCopy, t, title, style, versionChoices]);
+  }, [exportOptions, loadAllMessages, onCopy, subagents.length, t, title, style, versionChoices]);
 
   const exportMarkdownFile = useCallback(async () => {
     const name = `${toFileName(title) || session.sessionId}.md`;
@@ -516,7 +539,7 @@ export function SessionReader({
     } catch (error) {
       toast.error(rt("exportFailed", { error: extractErrorMessage(error) }));
     }
-  }, [exportOptions, rt, session, title, style, versionChoices]);
+  }, [exportOptions, loadAllMessages, rt, session, title, style, versionChoices]);
 
   const openFind = () => {
     setFindOpen(true);
@@ -840,6 +863,7 @@ export function SessionReader({
           hasPrev={hasPrev}
           hasNext={hasNext}
           canCopyMarkdown={!failed && turns.length > 0}
+          hasSubagents={subagents.length > 0}
           includeThinking={includeThinking}
           onIncludeThinkingChange={setIncludeThinking}
           onPrev={onPrev}
@@ -902,6 +926,7 @@ export function SessionReader({
           onStepFind={stepFind}
           onExportMarkdown={exportMarkdownFile}
         />
+        <UnmatchedSecurityReviews reviews={unmatchedReviews} />
         {versionGroups.size > 0 && <details className="shrink-0 border-b border-border px-5 py-2 text-caption">
           <summary className="cursor-pointer">{t("scope.messageVersions")}</summary>
           <p className="my-2 text-fg-3">{t("scope.messageVersionsNote")}</p>

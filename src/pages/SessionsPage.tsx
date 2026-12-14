@@ -19,9 +19,14 @@ import {
   getSessionKey,
   buildSessionLineage,
   canDeleteSession,
+  deleteSessionTargets,
+  filterChildrenForSegment,
+  getSessionSegments,
   isReviewSession,
   isSubagentSession,
+  planSessionDeletion,
 } from "@/components/sessions/utils";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 
 type SessionListRow =
@@ -61,10 +66,10 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
     selected?.sourcePath,
     selected?.sessionId,
   );
-  const copy = (s: string) =>
+  const copy = (s: string, message?: string) =>
     void navigator.clipboard
       .writeText(s)
-      .then(() => toast.success(l("已复制", "Copied")))
+      .then(() => toast.success(message || l("已复制", "Copied")))
       .catch((e) => toast.error(String(e)));
   const all = useMemo(() => list.data ?? [], [list.data]);
   const lineage = useMemo(() => buildSessionLineage(all), [all]);
@@ -88,18 +93,34 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
     () => (selected ? lineage.descendants(selected) : []),
     [lineage, selected],
   );
+  const selectedHasSiblingSegments = useMemo(
+    () => (selected ? getSessionSegments(selected, all).length > 1 : false),
+    [all, selected],
+  );
+  const selectedSegmentChildren = useMemo(
+    () =>
+      selected
+        ? filterChildrenForSegment(selected, all, selectedChildren)
+        : [],
+    [all, selected, selectedChildren],
+  );
   const selectedSubagents = useMemo(
-    () => selectedChildren.filter(isSubagentSession),
-    [selectedChildren],
+    () => selectedSegmentChildren.filter(isSubagentSession),
+    [selectedSegmentChildren],
   );
   const selectedReviews = useMemo(
     () =>
-      selectedChildren.filter(
+      selectedSegmentChildren.filter(
         (child) =>
           isReviewSession(child) &&
           child.parentSessionId === selected?.sessionId,
       ),
-    [selected?.sessionId, selectedChildren],
+    [selected?.sessionId, selectedSegmentChildren],
+  );
+  const selectedUsageChildIds = useMemo(
+    () =>
+      [...new Set(selectedChildren.map((child) => child.sessionId))].sort(),
+    [selectedChildren],
   );
   const openSubagent = (child: SessionMeta) => {
     setReaderParent(selected);
@@ -113,7 +134,7 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
       setSelected(null);
     }
   };
-  const deletingSubagents = useMemo(
+  const deletingChildren = useMemo(
     () =>
       deleting
         ? lineage.descendants(deleting).filter(canDeleteSession)
@@ -126,35 +147,54 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
       s.sessionId === selected?.sessionId &&
       s.providerId === selected?.providerId,
   );
-  const remove = async () => {
+  const remove = async (includeChildren: boolean) => {
     if (!deleting?.sourcePath) return;
     setBusy(true);
     try {
-      await sessionsApi.delete({
-        providerId: deleting.providerId,
-        sessionId: deleting.sessionId,
-        sourcePath: deleting.sourcePath,
-      });
-      for (const child of deletingSubagents) {
-        if (!child.sourcePath) continue;
-        await sessionsApi.delete({
-          providerId: child.providerId,
-          sessionId: child.sessionId,
-          sourcePath: child.sourcePath,
-        });
+      const targets = planSessionDeletion(
+        deleting,
+        deletingChildren,
+        includeChildren,
+      );
+      const result = await deleteSessionTargets(targets, sessionsApi.delete);
+      if (result.deleted.length > 0) {
+        const deletedKeys = new Set(result.deleted.map(getSessionKey));
+        if (selected && deletedKeys.has(getSessionKey(selected))) {
+          if (readerParent && !deletedKeys.has(getSessionKey(readerParent))) {
+            setSelected(readerParent);
+          } else {
+            setSelected(null);
+          }
+          setReaderParent(null);
+        } else if (
+          readerParent &&
+          deletedKeys.has(getSessionKey(readerParent))
+        ) {
+          setReaderParent(null);
+        }
+        setDeleting(null);
+        await client.invalidateQueries();
       }
-      if (selected && getSessionKey(selected) === getSessionKey(deleting)) setSelected(null);
-      setReaderParent(null);
-      setDeleting(null);
-      await client.invalidateQueries();
+      if (result.failed) {
+        const reason =
+          extractErrorMessage(result.failed.error) ||
+          String(result.failed.error);
+        toast.error(
+          result.deleted.length > 0
+            ? l(
+                `已删除 ${result.deleted.length} 个会话文件，其余删除失败：${reason}`,
+                `Deleted ${result.deleted.length} session file(s), but remaining deletion failed: ${reason}`,
+              )
+            : reason,
+        );
+        return;
+      }
       toast.success(
         l(
           "会话已删除，已采集用量继续保留",
           "Session deleted; collected usage retained",
         ),
       );
-    } catch (e) {
-      toast.error(String(e));
     } finally {
       setBusy(false);
     }
@@ -206,6 +246,8 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
           session={selected}
           subagents={selectedSubagents}
           reviews={selectedReviews}
+          usageChildIds={selectedUsageChildIds}
+          hasSiblingSegments={selectedHasSiblingSegments}
           backToParent={
             readerParent
               ? readerParent.title || readerParent.sessionId
@@ -222,7 +264,7 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
           onNext={() => setSelected(rows[index + 1])}
           onBack={closeReader}
           onLaunch={() => copy(selected.resumeCommand || "")}
-          onCopy={(text) => copy(text)}
+          onCopy={(text, message) => copy(text, message)}
           onOpenTerminalSettings={onSettings}
           onReload={() => void transcript.refetch()}
           onDelete={() => setDeleting(selected)}
@@ -330,8 +372,11 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
                         <SessionItem
                           session={s}
                           subagentCount={
-                            lineage.descendants(s).filter(isSubagentSession)
-                              .length
+                            filterChildrenForSegment(
+                              s,
+                              all,
+                              lineage.descendants(s).filter(isSubagentSession),
+                            ).length
                           }
                           showAppIcon
                           showDir={group !== "project"}
@@ -370,20 +415,22 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
       <ConfirmDialog
         isOpen={!!deleting}
         title={l("删除本机会话", "Delete local session")}
-        message={
-          deletingSubagents.length > 0
+        message={l(
+          "删除当前原始会话文件；删除前会采集并保存用量，历史统计继续保留。最近仍在写入的会话不能删除。",
+          "Delete the selected original session file after collecting its usage. Historical usage is retained. Recently active sessions cannot be deleted.",
+        )}
+        checkboxLabel={
+          deletingChildren.length > 0
             ? l(
-                `删除原始会话文件及 ${deletingSubagents.length} 个子代理会话文件；删除前会采集并保存用量，历史统计继续保留。最近仍在写入的会话不能删除。`,
-                `Delete the original session file and its ${deletingSubagents.length} subagent session files after collecting their usage. Historical usage is retained. Recently active sessions cannot be deleted.`,
+                `同时删除 ${deletingChildren.length} 个关联子会话文件（子代理 / 审核记录）`,
+                `Also delete ${deletingChildren.length} linked child session file(s) (subagents / reviews)`,
               )
-            : l(
-                "删除原始会话文件；删除前会采集并保存用量，历史统计继续保留。最近仍在写入的会话不能删除。",
-                "Delete the original session file after collecting its usage. Historical usage is retained. Recently active sessions cannot be deleted.",
-              )
+            : undefined
         }
+        checkboxDefaultChecked={false}
         pending={busy}
         onCancel={() => setDeleting(null)}
-        onConfirm={() => void remove()}
+        onConfirm={(includeChildren) => void remove(includeChildren)}
       />
     </>
   );

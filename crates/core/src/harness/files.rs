@@ -109,6 +109,11 @@ pub fn timestamp(v: &Value) -> Option<i64> {
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.timestamp())
 }
+pub fn timestamp_millis(v: &Value) -> Option<i64> {
+    v.as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp_millis())
+}
 pub fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     let file = fs::File::open(path).with_context(|| format!("Read {}", path.display()))?;
     if path.to_string_lossy().ends_with(".zst") || path.to_string_lossy().ends_with(".zstd") {

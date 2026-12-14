@@ -202,6 +202,23 @@ fn guardian_transcript_keeps_native_turn_and_parent_turn_ids() {
     assert_eq!(messages[0]["parentTurnId"], "parent-turn");
     assert_eq!(messages[1]["turnId"], "guardian-turn");
     assert_eq!(messages[1]["parentTurnId"], "parent-turn");
+
+    // Parent tool calls inherit turnId from task_started when passthrough metadata is absent
+    // and preserve millisecond timestamps for Guardian review window matching.
+    let parent_lines = vec![
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"parent-turn"}}),
+        json!({"type":"response_item","timestamp":"2026-12-07T06:03:53.750Z","payload":{
+            "type":"function_call","call_id":"call-1","name":"exec_command","arguments":"{\"cmd\":\"git status\"}"
+        }}),
+        json!({"type":"response_item","timestamp":"2026-12-07T06:03:55.125Z","payload":{
+            "type":"function_call_output","call_id":"call-1","output":"ok"
+        }}),
+    ];
+    let parent_messages = Codex.messages(&parent_lines);
+    assert_eq!(parent_messages[0]["turnId"], "parent-turn");
+    assert_eq!(parent_messages[0]["blocks"][0]["id"], "call-1");
+    assert_eq!(parent_messages[0]["ts"], 1_796_623_433_750_i64);
+    assert_eq!(parent_messages[1]["ts"], 1_796_623_435_125_i64);
 }
 
 #[test]

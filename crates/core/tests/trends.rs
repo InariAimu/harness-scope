@@ -147,7 +147,26 @@ fn session_ids_filter_aggregates_parent_and_subagent_usage() {
     add_session(&e, "parent", start, "codex", "parent");
     add_session(&e, "child", start + 1, "codex", "child");
     add_session(&e, "other", start + 2, "codex", "other");
-    let summary = e
+
+    // 1. No subagents: single parent session ID.
+    let parent_only = e
+        .execute(
+            "usage_query",
+            json!({
+                "kind": "summary",
+                "scope": "local",
+                "startDate": start,
+                "endDate": end,
+                "appType": "codex",
+                "sessionIds": ["parent"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(parent_only["totalRequests"], 1);
+    assert_eq!(parent_only["realTotalTokens"], 19);
+
+    // 2. Subagent with imported usage: parent + child aggregated together.
+    let with_child = e
         .execute(
             "usage_query",
             json!({
@@ -160,8 +179,25 @@ fn session_ids_filter_aggregates_parent_and_subagent_usage() {
             }),
         )
         .unwrap();
-    assert_eq!(summary["totalRequests"], 2);
-    assert_eq!(summary["realTotalTokens"], 38);
+    assert_eq!(with_child["totalRequests"], 2);
+    assert_eq!(with_child["realTotalTokens"], 38);
+
+    // 3. Subagent whose usage has not been imported yet: parent usage is still returned.
+    let with_unimported_child = e
+        .execute(
+            "usage_query",
+            json!({
+                "kind": "summary",
+                "scope": "local",
+                "startDate": start,
+                "endDate": end,
+                "appType": "codex",
+                "sessionIds": ["parent", "unimported-child"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(with_unimported_child["totalRequests"], 1);
+    assert_eq!(with_unimported_child["realTotalTokens"], 19);
 }
 
 #[test]

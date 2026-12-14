@@ -134,6 +134,111 @@ export function buildSessionLineage(sessions: SessionMeta[]): SessionLineage {
   return { roots, children, descendants };
 }
 
+/**
+ * 同一个 `(providerId, sessionId)` 可能因 Codex 续写/压缩分成多个 rollout 文件。
+ * 找出同线程的所有分段（按 `createdAt` 升序）。
+ */
+export function getSessionSegments(
+  session: SessionMeta,
+  allSessions: readonly SessionMeta[],
+): SessionMeta[] {
+  const lineageKey = getSessionLineageKey(session);
+  const segments = allSessions.filter(
+    (item) => getSessionLineageKey(item) === lineageKey,
+  );
+  if (segments.length <= 1) return segments;
+  return [...segments].sort((a, b) => {
+    const diff =
+      (a.createdAt ?? Number.MAX_SAFE_INTEGER) -
+      (b.createdAt ?? Number.MAX_SAFE_INTEGER);
+    if (diff !== 0) return diff;
+    return (a.sourcePath ?? "").localeCompare(b.sourcePath ?? "");
+  });
+}
+
+/**
+ * 当父线程拆成多个 rollout 分段文件时，按各分段的 `[createdAt, next.createdAt)` 窗口
+ * 把子会话（Guardian 审核 / 子代理）归到对应分段，避免后段打开时把前段的审核全当成「未关联」。
+ */
+export function filterChildrenForSegment(
+  session: SessionMeta,
+  allSessions: readonly SessionMeta[],
+  children: readonly SessionMeta[],
+): SessionMeta[] {
+  if (children.length === 0) return [];
+  const segments = getSessionSegments(session, allSessions);
+  if (segments.length <= 1) return [...children];
+  const targetKey = getSessionKey(session);
+  const index = segments.findIndex((item) => getSessionKey(item) === targetKey);
+  if (index < 0) return [...children];
+  const start = index === 0 ? -Infinity : segments[index].createdAt;
+  const end =
+    index + 1 < segments.length ? segments[index + 1].createdAt : Infinity;
+  return children.filter((child) => {
+    const created = child.createdAt;
+    if (created === undefined) return true;
+    if (start !== undefined && created < start) return false;
+    if (end !== undefined && created >= end) return false;
+    return true;
+  });
+}
+
+/**
+ * 规划要删除的会话文件顺序：
+ * - 默认只删当前单会话；
+ * - 显式勾选级联时，先删最深层后代再删父会话，避免父会话先删掉而子会话中途失败留下孤儿。
+ */
+export function planSessionDeletion(
+  target: SessionMeta,
+  deletableDescendants: readonly SessionMeta[],
+  includeChildren: boolean,
+): SessionMeta[] {
+  if (!includeChildren || deletableDescendants.length === 0) {
+    return [target];
+  }
+  const seen = new Set<string>();
+  const ordered: SessionMeta[] = [];
+  for (const session of [...deletableDescendants].reverse()) {
+    const key = getSessionKey(session);
+    if (seen.has(key) || key === getSessionKey(target)) continue;
+    seen.add(key);
+    ordered.push(session);
+  }
+  ordered.push(target);
+  return ordered;
+}
+
+export interface SessionDeleteBatchResult {
+  deleted: SessionMeta[];
+  failed?: { session: SessionMeta; error: unknown };
+}
+
+/** 依次删除规划好的目标会话；任一失败立即停止并返回已删除清单。 */
+export async function deleteSessionTargets(
+  targets: readonly SessionMeta[],
+  removeOne: (args: {
+    providerId: string;
+    sessionId: string;
+    sourcePath: string;
+  }) => Promise<unknown>,
+): Promise<SessionDeleteBatchResult> {
+  const deleted: SessionMeta[] = [];
+  for (const session of targets) {
+    if (!session.sourcePath) continue;
+    try {
+      await removeOne({
+        providerId: session.providerId,
+        sessionId: session.sessionId,
+        sourcePath: session.sourcePath,
+      });
+      deleted.push(session);
+    } catch (error) {
+      return { deleted, failed: { session, error } };
+    }
+  }
+  return { deleted };
+}
+
 export const getSessionTime = (session: SessionMeta) =>
   session.lastActiveAt ?? session.createdAt ?? 0;
 

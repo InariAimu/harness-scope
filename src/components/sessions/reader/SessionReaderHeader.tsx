@@ -37,6 +37,7 @@ import { HoverTip } from "@/components/ui/hover-tip";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { fieldClass } from "@/components/ui/input";
 import { useSessionUsageSummary } from "@/lib/query/usage";
+import { isEntirelyUnpriced } from "@/lib/providerAccounts";
 import { DRAG_REGION_ATTR } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import type { SessionMeta, TurnIndex } from "@/types";
@@ -74,6 +75,7 @@ export interface SessionReaderHeaderProps {
   hasPrev: boolean;
   hasNext: boolean;
   canCopyMarkdown: boolean;
+  hasSubagents?: boolean;
   includeThinking: boolean;
   onIncludeThinkingChange: (value: boolean) => void;
   onPrev: () => void;
@@ -96,6 +98,7 @@ export const SessionReaderHeader = memo(function SessionReaderHeader({
   hasPrev,
   hasNext,
   canCopyMarkdown,
+  hasSubagents = false,
   includeThinking,
   onIncludeThinkingChange,
   onPrev,
@@ -289,16 +292,20 @@ export const SessionReaderHeader = memo(function SessionReaderHeader({
           disabled={!canCopyMarkdown}
           onSelect={onCopyMarkdown}
         >
-          {t("sessionManager.copyAsMarkdown", {
-            defaultValue: "复制整段为 Markdown",
-          })}
+          {hasSubagents
+            ? t("sessionManager.copyAsMarkdownWithSubagents", {
+                defaultValue: "复制整段为 Markdown（含子代理）",
+              })
+            : t("sessionManager.copyAsMarkdown", {
+                defaultValue: "复制整段为 Markdown",
+              })}
         </DropdownMenuItem>
         <DropdownMenuItem
           className={sessionMenuItemClass}
           disabled={!canCopyMarkdown}
           onSelect={onExportMarkdown}
         >
-          {rt("exportMarkdown")}
+          {hasSubagents ? rt("exportMarkdownWithSubagents") : rt("exportMarkdown")}
         </DropdownMenuItem>
         <DropdownMenuCheckboxItem
           // 左边留出勾选标记的位置，避免和文字重叠
@@ -523,7 +530,7 @@ function SessionUsageSummary({
   childSessionIds?: string[];
 }) {
   const tokens = useUsageNumberFormat();
-  const { t, i18n } = useTranslation();
+  const { i18n } = useTranslation();
   const { costMoney, usdHint } = useMoneyFormat();
   const rt = useReaderT();
   const { data } = useSessionUsageSummary(
@@ -535,7 +542,13 @@ function SessionUsageSummary({
 
   const locale = getLocaleFromLanguage(getResolvedLang(i18n));
   const cost = parseFiniteNumber(data.totalCost);
-  const unpriced = (data.unpricedCount ?? 0) > 0;
+  const unpricedCount = data.unpricedCount ?? 0;
+  const allUnpriced = isEntirelyUnpriced(data);
+  const unpricedLabel =
+    unpricedCount > 0
+      ? rt("usage.unpricedCount", { count: fmtInt(unpricedCount, locale) })
+      : null;
+  const showCost = !allUnpriced && cost !== null;
   return (
     <>
       <Sep />
@@ -550,12 +563,20 @@ function SessionUsageSummary({
         })}
       >
         {rt("usage.tokens", { tokens: tokens(data.realTotalTokens) })}
-        {(unpriced || cost !== null) && (
+        {(showCost || unpricedLabel) && (
           <>
             {" · "}
-            <span title={unpriced ? undefined : usdHint(cost)}>
-              {unpriced ? t("usage.unpriced") : costMoney(cost, 2, data.costConverted)}
-            </span>
+            {showCost && (
+              <span title={usdHint(cost)}>
+                {costMoney(cost, 2, data.costConverted)}
+              </span>
+            )}
+            {showCost && unpricedLabel && " "}
+            {unpricedLabel && (
+              <span className="text-fg-3">
+                {showCost ? `(${unpricedLabel})` : unpricedLabel}
+              </span>
+            )}
           </>
         )}
       </span>
@@ -771,10 +792,20 @@ export const SessionReaderToolbar = memo(function SessionReaderToolbar({
                 </DropdownMenuCheckboxItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            <HoverTip content={rt("exportMarkdown")}>
+            <HoverTip
+              content={
+                subagents.length > 0
+                  ? rt("exportMarkdownWithSubagents")
+                  : rt("exportMarkdown")
+              }
+            >
               <button
                 type="button"
-                aria-label={rt("exportMarkdown")}
+                aria-label={
+                  subagents.length > 0
+                    ? rt("exportMarkdownWithSubagents")
+                    : rt("exportMarkdown")
+                }
                 disabled={turnIndex.length === 0}
                 onClick={onExportMarkdown}
                 className={cn(readerIconButton, "h-8 w-8")}

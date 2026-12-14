@@ -12,12 +12,8 @@ import { PathChip } from "./PathChip";
 import { SessionCodeBlock } from "./SessionCodeBlock";
 import { buildInputDiff, SessionDiff } from "./SessionDiff";
 import { SessionImageGrid } from "./SessionImage";
-import {
-  reviewSignaturePreview,
-  summarizeReviews,
-  uniqueReviews,
-} from "./reviews";
-import { SecurityReviewBadge } from "./SecurityReview";
+import { summarizeReviews } from "./reviews";
+import { SecurityReviewCards } from "./SecurityReview";
 import { isFailureStatus, shortenPath } from "./toolSummary";
 import type { ToolStep } from "./turns";
 
@@ -368,7 +364,6 @@ export const SessionStepDetails = memo(function SessionStepDetails({
   const child = subagentForStep?.(step.id);
   const reviews = reviewForStep?.(step.id);
   const summary = reviews ? summarizeReviews(reviews) : undefined;
-  const shownReviews = reviews ? uniqueReviews(reviews) : [];
 
   const command = call?.kind === "shell" ? fullCommand(call) : null;
   const showCommand = Boolean(command && command.trim() !== call?.title.trim());
@@ -425,49 +420,13 @@ export const SessionStepDetails = memo(function SessionStepDetails({
             : "ps-6",
       )}
     >
-      {summary && (
+      {summary && reviews && (
         <Section
           label={rt("securityReview")}
           collapsible
           defaultOpen={summary.outcome === "deny"}
         >
-          <div className="space-y-2">
-            {shownReviews.map((review) => (
-              <div
-                key={review.key}
-                className="space-y-1 rounded-[8px] bg-subtle px-3 py-2 text-caption"
-              >
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <SecurityReviewBadge reviews={[review]} showLabel />
-                  {review.riskLevel && (
-                    <span className="text-fg-3">
-                      {rt("reviewRisk", { level: review.riskLevel })}
-                    </span>
-                  )}
-                  {review.userAuthorization && (
-                    <span className="text-fg-3">
-                      {rt("reviewAuthorization", {
-                        level: review.userAuthorization,
-                      })}
-                    </span>
-                  )}
-                </div>
-                {shownReviews.length > 1 && review.signature && (
-                  <p
-                    title={review.signature}
-                    className="truncate font-mono text-fg-3"
-                  >
-                    {reviewSignaturePreview(review.signature)}
-                  </p>
-                )}
-                {review.rationale && (
-                  <p className="whitespace-pre-wrap break-words text-fg-2">
-                    {review.rationale}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
+          <SecurityReviewCards reviews={reviews} />
         </Section>
       )}
       {showCommand && command && (

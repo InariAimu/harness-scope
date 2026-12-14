@@ -3,6 +3,7 @@ import type { SessionMessage, SessionMeta } from "@/types";
 import {
   assignReviews,
   parseGuardianReviews,
+  reviewCallId,
   reviewSignature,
   summarizeReviews,
   type SecurityReview,
@@ -20,13 +21,15 @@ const textMessage = (
   role: string,
   text: string,
   parentTurnId?: string,
+  ts?: number,
 ): SessionMessage => ({
   role,
   parentTurnId,
+  ts,
   blocks: [{ type: "text", text }],
 });
 
-const actionRequest = (action: unknown, parentTurnId?: string) =>
+const actionRequest = (action: unknown, parentTurnId?: string, ts?: number) =>
   textMessage(
     "user",
     [
@@ -37,6 +40,7 @@ const actionRequest = (action: unknown, parentTurnId?: string) =>
       ">>> APPROVAL REQUEST END",
     ].join("\n"),
     parentTurnId,
+    ts,
   );
 
 const verdict = (value: Record<string, unknown>) =>
@@ -46,21 +50,48 @@ const callMessage = (
   id: string,
   turnId: string,
   input: string,
-): SessionMessage => ({
-  role: "assistant",
-  turnId,
-  blocks: [
+  output?: string,
+  times?: { callTs?: number; resultTs?: number },
+): SessionMessage[] => {
+  const msgs: SessionMessage[] = [
     {
-      type: "tool_call",
-      id,
-      rawName: "exec",
-      kind: "shell",
-      title: "exec",
-      inputPreview: input,
-      inputTotalLen: input.length,
+      role: "assistant",
+      turnId,
+      ts: times?.callTs,
+      blocks: [
+        {
+          type: "tool_call",
+          id,
+          rawName: "exec",
+          kind: "shell",
+          title: "exec",
+          inputPreview: input,
+          inputTotalLen: input.length,
+        },
+      ],
     },
-  ],
-});
+  ];
+  if (output !== undefined || times?.resultTs !== undefined) {
+    const text = output ?? "ok";
+    msgs.push({
+      role: "tool",
+      turnId,
+      ts: times?.resultTs,
+      blocks: [
+        {
+          type: "tool_result",
+          callId: id,
+          status: output !== undefined ? "error" : "success",
+          preview: text,
+          lineCount: text.split("\n").length,
+          totalLen: text.length,
+          truncated: false,
+        },
+      ],
+    });
+  }
+  return msgs;
+};
 
 const question = (turnId: string): SessionMessage => ({
   role: "user",
@@ -69,14 +100,18 @@ const question = (turnId: string): SessionMessage => ({
 });
 
 describe("parseGuardianReviews", () => {
-  it("extracts allow/deny verdicts with parent turns and action signatures", () => {
+  it("extracts allow/deny verdicts with parent turns, call IDs, timestamps, and action signatures", () => {
     const reviews = parseGuardianReviews(reviewSession("guardian"), [
       actionRequest(
         {
+          call_id: "call-1",
           tool: "exec_command",
           command: ["pwsh.exe", "-Command", "git add -- src/a.rs"],
+          justification: "Stage the edited source file",
+          cwd: "E:/repo",
         },
         "turn-1",
+        1_796_623_433_787,
       ),
       verdict({
         outcome: "allow",
@@ -102,6 +137,9 @@ describe("parseGuardianReviews", () => {
     expect(reviews).toHaveLength(2);
     expect(reviews[0]).toMatchObject({
       parentTurnId: "turn-1",
+      callId: "call-1",
+      requestedAt: 1_796_623_433_787,
+      contextClues: ["Stage the edited source file", "E:/repo"],
       outcome: "allow",
       signature: "git add -- src/a.rs",
       riskLevel: "low",
@@ -109,9 +147,18 @@ describe("parseGuardianReviews", () => {
     });
     expect(reviews[1]).toMatchObject({
       parentTurnId: "turn-2",
+      callId: undefined,
       outcome: "deny",
       signature: "*** Begin Patch\n*** Update File: a.rs\n*** End Patch",
     });
+  });
+
+  it("extracts call IDs from supported field names", () => {
+    expect(reviewCallId({ call_id: "c1" })).toBe("c1");
+    expect(reviewCallId({ callId: "c2" })).toBe("c2");
+    expect(reviewCallId({ tool_call_id: "c3" })).toBe("c3");
+    expect(reviewCallId({ toolCallId: "c4" })).toBe("c4");
+    expect(reviewCallId({ command: "git status" })).toBeUndefined();
   });
 
   it("ignores assistant text that is not a verdict", () => {
@@ -144,15 +191,61 @@ describe("parseGuardianReviews", () => {
 });
 
 describe("assignReviews", () => {
+  it("matches reliably by callId even when commands are identical or prefixes differ", () => {
+    const messages = [
+      question("t1"),
+      ...callMessage("call-1", "t1", 'exec_command({cmd:"cargo test"})'),
+      ...callMessage("call-2", "t1", 'exec_command({cmd:"cargo test"})'),
+    ];
+    const turns = buildTurns(messages);
+    const { byStep, unmatched } = assignReviews(turns, messages, [
+      {
+        key: "r1",
+        sessionId: "guardian",
+        parentTurnId: "t1",
+        callId: "call-2",
+        signature: "different representation",
+        outcome: "deny",
+      },
+    ]);
+
+    expect(unmatched).toHaveLength(0);
+    expect(byStep.size).toBe(1);
+    const matched = turns[0].steps.find((step) => byStep.has(step.id));
+    expect(matched?.kind).toBe("tool");
+    if (matched?.kind === "tool") {
+      expect(matched.call?.id).toBe("call-2");
+    }
+  });
+
+  it("marks a review unmatched when callId is present but does not match any step", () => {
+    const messages = [
+      question("t1"),
+      ...callMessage("call-1", "t1", 'exec_command({cmd:"cargo test"})'),
+    ];
+    const turns = buildTurns(messages);
+    const review: SecurityReview = {
+      key: "r1",
+      sessionId: "guardian",
+      parentTurnId: "t1",
+      callId: "call-missing",
+      signature: "cargo test",
+      outcome: "allow",
+    };
+    const { byStep, unmatched } = assignReviews(turns, messages, [review]);
+    expect(byStep.size).toBe(0);
+    expect(unmatched).toEqual([review]);
+  });
+
   it("matches a review to the reviewed call in the same parent turn", () => {
     const messages = [
       question("t1"),
-      callMessage(
+      ...callMessage(
         "call-1",
         "t1",
         'const r = await tools.exec_command({cmd:"git status --short"});',
       ),
-      callMessage(
+      ...callMessage(
         "call-2",
         "t1",
         'const r = await tools.exec_command({cmd:"git add -- src/a.rs"});',
@@ -169,7 +262,8 @@ describe("assignReviews", () => {
       },
     ];
 
-    const byStep = assignReviews(turns, messages, reviews);
+    const { byStep, unmatched } = assignReviews(turns, messages, reviews);
+    expect(unmatched).toHaveLength(0);
     const matched = turns[0].steps.find((step) => byStep.has(step.id));
     expect(matched?.kind).toBe("tool");
     if (matched?.kind === "tool") {
@@ -187,9 +281,9 @@ describe("assignReviews", () => {
     ].join("\n");
     const parentInput =
       'const r = await tools.exec_command({cmd:"$ErrorActionPreference=\'Stop\'\\nRemove-CleanWorktree -Repo talnix-hub -Path E:\\\\codex_temp\\\\one\\nRemove-CleanWorktree -Repo talnix-hub -Path E:\\\\codex_temp\\\\two\\nRemove-CleanWorktree -Repo talnix-hub -Path E:\\\\codex_temp\\\\three';
-    const messages = [question("t1"), callMessage("call-1", "t1", parentInput)];
+    const messages = [question("t1"), ...callMessage("call-1", "t1", parentInput)];
     const turns = buildTurns(messages);
-    const byStep = assignReviews(turns, messages, [
+    const { byStep, unmatched } = assignReviews(turns, messages, [
       {
         key: "r1",
         sessionId: "guardian",
@@ -199,6 +293,7 @@ describe("assignReviews", () => {
       },
     ]);
 
+    expect(unmatched).toHaveLength(0);
     expect(byStep.size).toBe(1);
     expect(byStep.get(turns[0].steps[0].id)?.[0].outcome).toBe("deny");
   });
@@ -206,14 +301,14 @@ describe("assignReviews", () => {
   it("keeps several reviews that audit one exec step on that step", () => {
     const messages = [
       question("t1"),
-      callMessage(
+      ...callMessage(
         "call-1",
         "t1",
         'exec({code:"await tools.exec_command({cmd:\\"git add a\\"}); await tools.exec_command({cmd:\\"git add b\\"})"})',
       ),
     ];
     const turns = buildTurns(messages);
-    const byStep = assignReviews(turns, messages, [
+    const { byStep, unmatched } = assignReviews(turns, messages, [
       {
         key: "r1",
         sessionId: "guardian",
@@ -229,20 +324,52 @@ describe("assignReviews", () => {
         outcome: "allow",
       },
     ]);
+    expect(unmatched).toHaveLength(0);
     expect(byStep.get(turns[0].steps[0].id)).toHaveLength(2);
     expect(summarizeReviews(byStep.get(turns[0].steps[0].id)!)).toMatchObject({
       outcome: "allow",
     });
   });
 
-  it("distributes identical reviews across identical calls in order", () => {
+  it("marks ambiguous identical calls without callId or rejection distinction as unmatched", () => {
     const messages = [
       question("t1"),
-      callMessage("call-1", "t1", 'exec_command({cmd:"cargo test"})'),
-      callMessage("call-2", "t1", 'exec_command({cmd:"cargo test"})'),
+      ...callMessage("call-1", "t1", 'exec_command({cmd:"cargo test"})'),
+      ...callMessage("call-2", "t1", 'exec_command({cmd:"cargo test"})'),
     ];
     const turns = buildTurns(messages);
-    const byStep = assignReviews(turns, messages, [
+    const r1: SecurityReview = {
+      key: "r1",
+      sessionId: "guardian",
+      parentTurnId: "t1",
+      signature: "cargo test",
+      outcome: "allow",
+    };
+    const r2: SecurityReview = {
+      key: "r2",
+      sessionId: "guardian",
+      parentTurnId: "t1",
+      signature: "cargo test",
+      outcome: "deny",
+    };
+    const { byStep, unmatched } = assignReviews(turns, messages, [r1, r2]);
+    expect(byStep.size).toBe(0);
+    expect(unmatched).toEqual([r1, r2]);
+  });
+
+  it("disambiguates identical calls when one was rejected and the other was not", () => {
+    const messages = [
+      question("t1"),
+      ...callMessage("call-1", "t1", 'exec_command({cmd:"cargo test"})'),
+      ...callMessage(
+        "call-2",
+        "t1",
+        'exec_command({cmd:"cargo test"})',
+        "Rejected(unacceptable risk)",
+      ),
+    ];
+    const turns = buildTurns(messages);
+    const { byStep, unmatched } = assignReviews(turns, messages, [
       {
         key: "r1",
         sessionId: "guardian",
@@ -255,33 +382,274 @@ describe("assignReviews", () => {
         sessionId: "guardian",
         parentTurnId: "t1",
         signature: "cargo test",
-        outcome: "allow",
+        outcome: "deny",
       },
     ]);
-    expect(byStep.size).toBe(2);
+    expect(unmatched).toHaveLength(0);
+    expect(byStep.get(turns[0].steps[0].id)?.[0].outcome).toBe("allow");
+    expect(byStep.get(turns[0].steps[1].id)?.[0].outcome).toBe("deny");
   });
 
-  it("does not assign a review across turns when the scoped turn has a step", () => {
+  it("does not attach an unmatched review to an unrelated tool call in the turn", () => {
     const messages = [
       question("t1"),
-      callMessage("call-1", "t1", 'exec_command({cmd:"git status"})'),
+      ...callMessage("call-1", "t1", 'exec_command({cmd:"git status"})'),
       question("t2"),
-      callMessage("call-2", "t2", 'exec_command({cmd:"git diff"})'),
+      ...callMessage(
+        "call-2",
+        "t2",
+        'exec_command({cmd:"git diff"})',
+        "Rejected(unrelated command)",
+      ),
     ];
     const turns = buildTurns(messages);
-    const byStep = assignReviews(turns, messages, [
+    const review: SecurityReview = {
+      key: "r1",
+      sessionId: "guardian",
+      parentTurnId: "t2",
+      signature: "rm -rf /tmp/other",
+      outcome: "deny",
+    };
+    const { byStep, unmatched } = assignReviews(turns, messages, [review]);
+    expect(byStep.size).toBe(0);
+    expect(unmatched).toEqual([review]);
+  });
+
+  it("does not leak a review to another turn when its parentTurnId has no tool steps", () => {
+    const messages = [
+      question("t1"),
+      ...callMessage("call-1", "t1", 'exec_command({cmd:"git status"})'),
+      question("t2"),
+    ];
+    const turns = buildTurns(messages);
+    const review: SecurityReview = {
+      key: "r1",
+      sessionId: "guardian",
+      parentTurnId: "t2",
+      signature: "git status",
+      outcome: "allow",
+    };
+    const { byStep, unmatched } = assignReviews(turns, messages, [review]);
+    expect(byStep.size).toBe(0);
+    expect(unmatched).toEqual([review]);
+  });
+
+  it("matches by execution window [callTs, resultTs] when an exec preview truncates the audited command", () => {
+    const messages = [
+      question("t1"),
+      ...callMessage(
+        "call-1",
+        "t1",
+        "const preamble = '...long js setup truncated before the audited command...';",
+        undefined,
+        { callTs: 10_000, resultTs: 15_000 },
+      ),
+      ...callMessage(
+        "call-2",
+        "t1",
+        "const nextStep = '...another exec call...';",
+        undefined,
+        { callTs: 16_000, resultTs: 20_000 },
+      ),
+    ];
+    const turns = buildTurns(messages);
+    const { byStep, unmatched } = assignReviews(turns, messages, [
       {
         key: "r1",
         sessionId: "guardian",
-        parentTurnId: "t2",
-        signature: "unmatched command",
+        parentTurnId: "t1",
+        requestedAt: 10_040,
+        signature: "git checkout -- src/app.tsx",
         outcome: "allow",
       },
     ]);
+    expect(unmatched).toHaveLength(0);
     expect(byStep.size).toBe(1);
-    const matched = turns[1].steps.find((step) => byStep.has(step.id));
-    expect(matched).toBeDefined();
-    const firstTurnMatched = turns[0].steps.some((step) => byStep.has(step.id));
-    expect(firstTurnMatched).toBe(false);
+    expect(byStep.get(turns[0].steps[0].id)?.[0].key).toBe("r1");
+  });
+
+  it("disambiguates concurrent identical commands in the same timestamp window via justification/cwd", () => {
+    const messages = [
+      question("t1"),
+      ...callMessage(
+        "call-hub",
+        "t1",
+        '{"cmd":"git fetch --prune origin","justification":"Fetch hub repo"}',
+        undefined,
+        { callTs: 10_000, resultTs: 12_000 },
+      ),
+      ...callMessage(
+        "call-link",
+        "t1",
+        '{"cmd":"git fetch --prune origin","justification":"Fetch link repo"}',
+        undefined,
+        { callTs: 10_002, resultTs: 12_100 },
+      ),
+    ];
+    const turns = buildTurns(messages);
+    const { byStep, unmatched } = assignReviews(turns, messages, [
+      {
+        key: "r-link",
+        sessionId: "guardian",
+        parentTurnId: "t1",
+        requestedAt: 10_040,
+        signature: "git fetch --prune origin",
+        contextClues: ["Fetch link repo"],
+        outcome: "allow",
+      },
+    ]);
+    expect(unmatched).toHaveLength(0);
+    expect(byStep.size).toBe(1);
+    expect(byStep.get(turns[0].steps[1].id)?.[0].key).toBe("r-link");
+  });
+
+  it("leaves a review unmatched when requestedAt falls outside all call execution windows and command does not match", () => {
+    const messages = [
+      question("t1"),
+      ...callMessage(
+        "call-1",
+        "t1",
+        'exec_command({cmd:"git status"})',
+        undefined,
+        { callTs: 10_000, resultTs: 11_000 },
+      ),
+    ];
+    const turns = buildTurns(messages);
+    const review: SecurityReview = {
+      key: "r1",
+      sessionId: "guardian",
+      parentTurnId: "t1",
+      requestedAt: 12_500,
+      signature: "rm -rf /tmp/unrelated",
+      outcome: "deny",
+    };
+    const { byStep, unmatched } = assignReviews(turns, messages, [review]);
+    expect(byStep.size).toBe(0);
+    expect(unmatched).toEqual([review]);
+  });
+
+  it("extends an async exec cell window through its matching wait call", () => {
+    const messages: SessionMessage[] = [
+      question("t1"),
+      {
+        role: "assistant",
+        turnId: "t1",
+        ts: 10_000,
+        blocks: [
+          {
+            type: "tool_call",
+            id: "exec-1",
+            rawName: "exec",
+            kind: "shell",
+            title: "exec",
+            inputPreview: "const setup = 'long script truncated before command';",
+            inputTotalLen: 1500,
+          },
+        ],
+      },
+      {
+        role: "tool",
+        turnId: "t1",
+        ts: 10_100,
+        blocks: [
+          {
+            type: "tool_result",
+            callId: "exec-1",
+            status: "success",
+            preview: "Script running with cell ID g7:16\nWall time 0.1 seconds",
+            lineCount: 2,
+            totalLen: 55,
+            truncated: false,
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        turnId: "t1",
+        ts: 10_200,
+        blocks: [
+          {
+            type: "tool_call",
+            id: "wait-1",
+            rawName: "wait",
+            kind: "other",
+            title: "wait",
+            inputPreview: '{"cell_id":"g7:16","max_tokens":4000}',
+            inputTotalLen: 37,
+          },
+        ],
+      },
+      {
+        role: "tool",
+        turnId: "t1",
+        ts: 15_000,
+        blocks: [
+          {
+            type: "tool_result",
+            callId: "wait-1",
+            status: "success",
+            preview: "Script completed",
+            lineCount: 1,
+            totalLen: 16,
+            truncated: false,
+          },
+        ],
+      },
+    ];
+    const turns = buildTurns(messages);
+    const { byStep, unmatched } = assignReviews(turns, messages, [
+      {
+        key: "r-async",
+        sessionId: "guardian",
+        parentTurnId: "t1",
+        requestedAt: 10_500,
+        signature: "git add -- src/main.rs",
+        outcome: "allow",
+      },
+    ]);
+    expect(unmatched).toHaveLength(0);
+    expect(byStep.size).toBe(1);
+    const matched = turns[0].steps.find((step) => byStep.has(step.id));
+    expect(matched?.kind).toBe("tool");
+    if (matched?.kind === "tool") {
+      expect(matched.call?.id).toBe("exec-1");
+    }
+  });
+
+  it("ignores reviews belonging to sibling rollout segments when hasSiblingSegments is true", () => {
+    const messages = [
+      question("t-seg2"),
+      ...callMessage("call-2", "t-seg2", 'exec_command({cmd:"git status"})', undefined, {
+        callTs: 20_000,
+        resultTs: 21_000,
+      }),
+    ];
+    const turns = buildTurns(messages);
+    const { byStep, unmatched } = assignReviews(
+      turns,
+      messages,
+      [
+        {
+          key: "r-seg1",
+          sessionId: "guardian",
+          parentTurnId: "t-seg1",
+          requestedAt: 5_000,
+          signature: "git diff",
+          outcome: "allow",
+        },
+        {
+          key: "r-seg2",
+          sessionId: "guardian",
+          parentTurnId: "t-seg2",
+          requestedAt: 20_100,
+          signature: "git status",
+          outcome: "allow",
+        },
+      ],
+      { hasSiblingSegments: true },
+    );
+    expect(unmatched).toHaveLength(0);
+    expect(byStep.size).toBe(1);
+    expect(byStep.get(turns[0].steps[0].id)?.[0].key).toBe("r-seg2");
   });
 });
