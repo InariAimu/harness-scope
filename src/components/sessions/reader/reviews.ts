@@ -1,5 +1,23 @@
 import type { SessionMessage, SessionMeta } from "@/types";
+import {
+  getSessionKey,
+  getSessionLineageKey,
+  isReviewSession,
+  type SessionLineage,
+} from "../utils";
 import type { SessionTurn, ToolStep } from "./turns";
+
+/**
+ * 一个 guardian 文件可能包含同一父线程多个分段的审核。
+ * 读取全部直属审核日志，等解析出每条动作后再按父 turn / 请求时间划分。
+ */
+export const guardianSessionsFor = (
+  parent: SessionMeta,
+  lineage: SessionLineage,
+): SessionMeta[] =>
+  (lineage.children.get(getSessionLineageKey(parent)) ?? []).filter(
+    isReviewSession,
+  );
 
 /** Codex guardian 审核结论：放行或拦截。 */
 export type ReviewOutcome = "allow" | "deny" | "unknown";
@@ -192,7 +210,7 @@ export function parseGuardianReviews(
           ? "deny"
           : "unknown";
     reviews.push({
-      key: `${session.providerId}:${session.sessionId}:${pending.seq}`,
+      key: `${getSessionKey(session)}:${pending.seq}`,
       sessionId: session.sessionId,
       parentTurnId: pending.parentTurnId ?? message.parentTurnId,
       callId: reviewCallId(pending.action),
@@ -331,7 +349,10 @@ export function assignReviews(
   const cellOwners = new Map<string, IndexedToolStep>();
   const steps: IndexedToolStep[] = turns.flatMap((turn) =>
     flattenToolSteps(turn)
-      .filter((step) => Boolean(step.call))
+      // 合并阅读时，子代理可能复用父会话的 callId，不能参与父级审核配对。
+      .filter(
+        (step) => Boolean(step.call) && !messages[step.messageIndex]?.sourcePath,
+      )
       .map((step) => {
         const rawName = step.call?.rawName ?? "";
         const resultPreview = step.result?.preview ?? "";
@@ -370,19 +391,13 @@ export function assignReviews(
         return indexed;
       }),
   );
-  if (steps.length === 0) {
-    return {
-      byStep,
-      unmatched: options.hasSiblingSegments ? [] : [...reviews],
-    };
-  }
-  const turnIds = new Set(
-    messages.map((message) => message.turnId).filter(Boolean),
-  );
+  const turnIds = new Set<string>();
   const hasTurnIds = steps.some((step) => Boolean(step.turnId));
   let segmentStartTs: number | undefined;
   let segmentEndTs: number | undefined;
   for (const message of messages) {
+    if (message.sourcePath) continue;
+    if (message.turnId) turnIds.add(message.turnId);
     if (message.ts === undefined) continue;
     segmentStartTs =
       segmentStartTs === undefined
@@ -408,7 +423,8 @@ export function assignReviews(
         review.requestedAt < segmentStartTs || review.requestedAt > segmentEndTs
       );
     }
-    return false;
+    // 父会话尚未加载时，不能把整份共享日志暂时当成本段的未关联审核。
+    return steps.length === 0;
   };
 
   const attach = (stepId: string, review: SecurityReview) => {
@@ -418,6 +434,8 @@ export function assignReviews(
   };
 
   for (const review of reviews) {
+    // 先判断分段再查 callId，避免其他分段的同名调用覆盖本段的结论。
+    if (belongsToOtherSegment(review)) continue;
     if (review.callId) {
       let idMatches = steps.filter((step) => step.callId === review.callId);
       if (idMatches.length > 1 && review.parentTurnId) {
@@ -427,11 +445,9 @@ export function assignReviews(
         if (sameTurn.length > 0) idMatches = sameTurn;
       }
       if (idMatches.length === 1) attach(idMatches[0].id, review);
-      else if (!belongsToOtherSegment(review)) unmatched.push(review);
+      else unmatched.push(review);
       continue;
     }
-
-    if (belongsToOtherSegment(review)) continue;
 
     const scoped =
       review.parentTurnId && hasTurnIds

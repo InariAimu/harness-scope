@@ -53,11 +53,11 @@ import {
   canDeleteSession,
   formatClock,
   formatShortDateTime,
-  getSessionLineageKey,
-  getSubagentLabel,
+  getSessionKey,
   isSessionAppId,
 } from "../utils";
 import { useReaderT } from "./i18n";
+import { groupSubagentSegments, segmentLabel } from "./subagents";
 import { PathChip } from "./PathChip";
 import { formatDuration } from "./toolSummary";
 import type { ReaderFilter } from "./turns";
@@ -618,6 +618,7 @@ export const SessionReaderToolbar = memo(function SessionReaderToolbar({
     session.createdAt,
     session.lastActiveAt,
   );
+  const agentGroups = groupSubagentSegments(subagents);
   const toolCount = turnIndex.reduce((sum, item) => sum + item.stepCount, 0);
 
   return (
@@ -702,22 +703,24 @@ export const SessionReaderToolbar = memo(function SessionReaderToolbar({
                     type="button"
                     className="shrink-0 rounded-control px-1.5 py-0.5 text-caption text-action-text transition-colors hover:bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    {rt("subagentList", { count: subagents.length })}
+                    {rt("subagentList", { count: agentGroups.length })}
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent
                   align="start"
                   className="w-[240px] rounded-panel p-1 shadow-v7-md"
                 >
-                  {subagents.map((child) => (
-                    <DropdownMenuItem
-                      key={getSessionLineageKey(child)}
-                      className={sessionMenuItemClass}
-                      onSelect={() => onOpenSubagent(child)}
-                    >
-                      {getSubagentLabel(child)}
-                    </DropdownMenuItem>
-                  ))}
+                  {agentGroups.flatMap((group) =>
+                    group.map((child, index) => (
+                      <DropdownMenuItem
+                        key={getSessionKey(child)}
+                        className={sessionMenuItemClass}
+                        onSelect={() => onOpenSubagent(child)}
+                      >
+                        {segmentLabel(child, index, group.length)}
+                      </DropdownMenuItem>
+                    )),
+                  )}
                 </DropdownMenuContent>
               </DropdownMenu>
             </>

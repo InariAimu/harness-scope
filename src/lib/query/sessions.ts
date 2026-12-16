@@ -88,8 +88,15 @@ export function useSessionTranscripts(sessions: SessionMeta[]) {
   });
   const signature = queries
     .map(
-      (query) =>
-        `${query.dataUpdatedAt}:${query.data?.messages.length ?? 0}:${query.data?.done ?? false}`,
+      (query, index) =>
+        JSON.stringify([
+          sessions[index].providerId,
+          sessions[index].sessionId,
+          sessions[index].sourcePath,
+          query.dataUpdatedAt,
+          query.data?.messages.length,
+          query.data?.done,
+        ]),
     )
     .join("|");
   // Keep the merged input stable so turns are not rebuilt on every render.

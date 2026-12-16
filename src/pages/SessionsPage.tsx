@@ -10,6 +10,7 @@ import type { SessionMeta } from "@/types";
 import { useSessionTranscript } from "@/lib/query/sessions";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { SessionReader } from "@/components/sessions/reader/SessionReader";
+import { guardianSessionsFor } from "@/components/sessions/reader/reviews";
 import { SessionItem } from "@/components/sessions/SessionItem";
 import { Button } from "@/components/ui/button";
 import { SearchField } from "@/components/ui/search-field";
@@ -17,8 +18,9 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { toast } from "@/lib/toast";
 import {
   getSessionKey,
+  getSessionLineageKey,
   buildSessionLineage,
-  canDeleteSession,
+  getDeletableDescendants,
   deleteSessionTargets,
   filterChildrenForSegment,
   getSessionSegments,
@@ -109,13 +111,8 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
     [selectedSegmentChildren],
   );
   const selectedReviews = useMemo(
-    () =>
-      selectedSegmentChildren.filter(
-        (child) =>
-          isReviewSession(child) &&
-          child.parentSessionId === selected?.sessionId,
-      ),
-    [selected?.sessionId, selectedSegmentChildren],
+    () => (selected ? guardianSessionsFor(selected, lineage) : []),
+    [selected, lineage],
   );
   const selectedUsageChildIds = useMemo(
     () =>
@@ -137,9 +134,9 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
   const deletingChildren = useMemo(
     () =>
       deleting
-        ? lineage.descendants(deleting).filter(canDeleteSession)
+        ? getDeletableDescendants(deleting, all, lineage)
         : [],
-    [deleting, lineage],
+    [all, deleting, lineage],
   );
   const index = rows.findIndex(
     (s) =>
@@ -372,11 +369,13 @@ export function SessionsPage({ onSettings }: { onSettings: () => void }) {
                         <SessionItem
                           session={s}
                           subagentCount={
-                            filterChildrenForSegment(
-                              s,
-                              all,
-                              lineage.descendants(s).filter(isSubagentSession),
-                            ).length
+                            new Set(
+                              filterChildrenForSegment(
+                                s,
+                                all,
+                                lineage.descendants(s).filter(isSubagentSession),
+                              ).map(getSessionLineageKey),
+                            ).size
                           }
                           showAppIcon
                           showDir={group !== "project"}

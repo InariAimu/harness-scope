@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { SessionMessage, SessionMeta } from "@/types";
-import { assignSubagents, mergeSubagentMessages } from "./subagents";
+import { buildSessionLineage, filterChildrenForSegment } from "../utils";
+import { getAgentReaderStyle } from "./agentStyles";
+import { transcriptToMarkdown } from "./exportMarkdown";
+import { assignSubagents, groupSubagentSegments, mergeSubagentMessages, type SubagentTranscript } from "./subagents";
+import { selectMessageVersions } from "./versions";
 import { buildTurns } from "./turns";
 
 const session = (sessionId: string, createdAt?: number): SessionMeta => ({
@@ -57,6 +61,63 @@ describe("mergeSubagentMessages", () => {
     expect(merged[2].sourcePath).toBe("C:/logs/child.jsonl");
     expect(merged[2].turnId).toBe("sub:child:t1");
     expect(merged.some((item) => item.id === "antigravity:initialization")).toBe(false);
+  });
+
+  it("retains both files of a single agent in the reader and Markdown, even with reused ids", () => {
+    const root = session("root", 100);
+    const first = { ...session("agent", 200), parentSessionId: "root", sourcePath: "/a.jsonl" };
+    const second = { ...first, createdAt: 300, sourcePath: "/b.jsonl" };
+    const all = [second, first, first, root];
+    const files = filterChildrenForSegment(root, all, buildSessionLineage(all).descendants(root));
+    expect(files).toHaveLength(2);
+    expect(groupSubagentSegments(files)).toEqual([[first, second]]);
+
+    const merged = mergeSubagentMessages(
+      [message("parent", "user", 100, "parent question", "t1")],
+      files.map((file): SubagentTranscript => ({
+        session: file,
+        messages: [
+          {
+            ...message("q", "user", file.createdAt!, "task", "t1"),
+            versionGroup: "reused",
+            versionIndex: 0,
+            versionSelected: true,
+          },
+          {
+            role: "assistant",
+            turnId: "t1",
+            blocks: [{
+              type: "tool_call", id: "call", rawName: "invoke_subagent",
+              kind: "agent", title: "invoke_subagent", inputPreview: "{}", inputTotalLen: 2,
+            }],
+          },
+          {
+            role: "tool",
+            turnId: "t1",
+            blocks: [{
+              type: "tool_result", callId: "call", status: "success",
+              preview: file.sourcePath!, totalLen: 8, lineCount: 1, truncated: false,
+            }],
+          },
+          message("reply", "assistant", file.createdAt! + 1, file === first ? "body A" : "body B", "t1"),
+        ],
+      })),
+    );
+    const turns = buildTurns(selectMessageVersions(merged, {}));
+    expect(turns.map((turn) => turn.sourcePath)).toEqual([undefined, "/a.jsonl", "/b.jsonl"]);
+    expect(new Set(turns.map((turn) => turn.key)).size).toBe(3);
+    for (const turn of turns.slice(1)) {
+      expect(turn.question?.text).toBe("task");
+      expect(turn.steps.find((step) => step.kind === "tool")?.result?.preview).toBe(turn.sourcePath);
+    }
+    expect(turns.slice(1).map((turn) => turn.final?.text)).toEqual(["body A", "body B"]);
+    const assignment = assignSubagents(turns, files);
+    expect(assignment.byStep.size).toBe(0);
+    expect([...assignment.counts]).toEqual([[0, 1]]);
+    const markdown = transcriptToMarkdown("root", turns, {
+      appName: "Codex", youLabel: "User", style: getAgentReaderStyle("codex"), t: (key) => key,
+    });
+    expect(markdown.match(/body [AB]/g)).toEqual(["body A", "body B"]);
   });
 
   it("appends children without timestamps and keeps messages without blocks readable", () => {

@@ -241,7 +241,8 @@ export function SessionReader({
   );
   const failed = transcript.isError;
   // 子代理阅读页不展示它的初始化系统提示；父会话保持原样。
-  const visibleMessages = useMemo(
+  const subagentTranscripts = useSessionTranscripts(subagents);
+  const parentMessages = useMemo(
     () =>
       session.parentSessionId
         ? transcript.messages.filter(
@@ -249,6 +250,17 @@ export function SessionReader({
           )
         : transcript.messages,
     [session.parentSessionId, transcript.messages],
+  );
+
+  const visibleMessages = useMemo(
+    () => mergeSubagentMessages(
+      parentMessages,
+      subagents.map((child, index) => ({
+        session: child,
+        messages: subagentTranscripts.messages[index] ?? [],
+      })),
+    ),
+    [parentMessages, subagents, subagentTranscripts.messages],
   );
 
   // 流式数据每到一批就重建 turn；交给低优先级渲染，滚动和点击不被打断
@@ -262,10 +274,10 @@ export function SessionReader({
   const localIndex = useMemo(() => buildTurnIndex(turns), [turns]);
   const headerTurns = transcript.header?.turns;
   const turnIndex =
-    !session.parentSessionId && headerTurns && headerTurns.length > 0
+    !session.parentSessionId && subagents.length === 0 && headerTurns && headerTurns.length > 0
       ? headerTurns
       : localIndex;
-  const model = useMemo(() => latestModel(messages), [messages]);
+  const model = useMemo(() => latestModel(parentMessages), [parentMessages]);
   const title = readerTitle(session, turnIndex);
   const childSessionIds = useMemo(
     () =>
@@ -287,7 +299,7 @@ export function SessionReader({
     return assignReviews(turns, messages, records, { hasSiblingSegments });
   }, [hasSiblingSegments, messages, reviewTranscripts.messages, reviews, turns]);
   const { byStep: subagentByStep, counts: subagentCountByTurn } = useMemo(
-    () => assignSubagents(turns, subagents),
+    () => assignSubagents(turns.filter((turn) => !turn.sourcePath), subagents),
     [subagents, turns],
   );
 
@@ -499,16 +511,12 @@ export function SessionReader({
   const copyTurn = useCallback(
     async (turnKey: string) => {
       try {
-        const full = await sessionsApi.getMessages(
-          session.providerId,
-          session.sourcePath!,
-          session.sessionId,
-        );
+        const full = await loadAllMessages();
         const turn = buildTurns(selectMessageVersions(full, versionChoices), { style }).find((item) => item.key === turnKey);
         if (turn) onCopy(turnToMarkdown(turn, exportOptions), rt("turnCopied"));
       } catch (error) { toast.error(extractErrorMessage(error)); }
     },
-    [exportOptions, onCopy, rt, session.providerId, session.sessionId, session.sourcePath, style, versionChoices],
+    [exportOptions, loadAllMessages, onCopy, rt, style, versionChoices],
   );
 
   const copyMarkdown = useCallback(async () => {
@@ -611,7 +619,7 @@ export function SessionReader({
   const loadingFirst =
     !failed &&
     messages.length === 0 &&
-    (transcript.isLoading || transcript.isStreaming);
+    (transcript.isLoading || transcript.isStreaming || subagentTranscripts.isLoading);
   const progress =
     transcript.isStreaming || messages !== selectedMessages
       ? transcript.progress
@@ -874,7 +882,11 @@ export function SessionReader({
           onCopyMarkdown={copyMarkdown}
           onExportMarkdown={exportMarkdownFile}
           onOpenTerminalSettings={onOpenTerminalSettings}
-          onReload={onReload}
+          onReload={() => {
+            onReload();
+            void subagentTranscripts.refetch();
+            void reviewTranscripts.refetch();
+          }}
           onDelete={onDelete}
         />
         {backToParent && (
@@ -926,6 +938,12 @@ export function SessionReader({
           onStepFind={stepFind}
           onExportMarkdown={exportMarkdownFile}
         />
+        {subagentTranscripts.isError && (
+          <div role="alert" className="flex items-center gap-2 px-6 py-1 text-caption text-danger-text">
+            {rt("subagentList", { count: subagents.length })} · {t("sessionManager.readFailed")}
+            <button type="button" onClick={() => void subagentTranscripts.refetch()}>{t("common.retry")}</button>
+          </div>
+        )}
         <UnmatchedSecurityReviews reviews={unmatchedReviews} />
         {versionGroups.size > 0 && <details className="shrink-0 border-b border-border px-5 py-2 text-caption">
           <summary className="cursor-pointer">{t("scope.messageVersions")}</summary>

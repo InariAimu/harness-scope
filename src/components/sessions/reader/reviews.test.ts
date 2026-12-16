@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { SessionMessage, SessionMeta } from "@/types";
+import { buildSessionLineage } from "../utils";
 import {
   assignReviews,
+  guardianSessionsFor,
   parseGuardianReviews,
   reviewCallId,
   reviewSignature,
@@ -187,6 +189,96 @@ describe("parseGuardianReviews", () => {
     expect(
       reviewSignature({ original_command: "openssl s_client", chars: "q" }),
     ).toBe("openssl s_client");
+  });
+});
+
+describe("shared guardian logs", () => {
+  it("loads the same direct log for both rollouts and assigns its records separately", () => {
+    const a: SessionMeta = {
+      providerId: "codex",
+      sessionId: "thread",
+      sourcePath: "/a.jsonl",
+      createdAt: 1_000,
+    };
+    const b = { ...a, sourcePath: "/b.jsonl", createdAt: 5_000 };
+    const guardian = {
+      ...reviewSession("guardian"),
+      parentSessionId: a.sessionId,
+      createdAt: 1_100,
+    };
+    const child = {
+      ...a,
+      sessionId: "agent",
+      sourcePath: "/child.jsonl",
+      parentSessionId: a.sessionId,
+    };
+    const nested = { ...reviewSession("nested"), parentSessionId: "agent" };
+    const lineage = buildSessionLineage([a, b, guardian, child, nested]);
+    const log = [
+      actionRequest({ call_id: "call", command: "git status" }, "A", 1_200),
+      verdict({ outcome: "allow" }),
+      actionRequest({ call_id: "call", command: "git diff" }, "B", 5_200),
+      verdict({ outcome: "deny" }),
+      actionRequest({ call_id: "missing" }, "B", 5_220),
+      verdict({ outcome: "deny", rationale: "unlinked" }),
+    ];
+    for (const [parent, turnId, outcome] of [
+      [a, "A", "allow"],
+      [b, "B", "deny"],
+    ] as const) {
+      const files = guardianSessionsFor(parent, lineage);
+      expect(files).toEqual([guardian]);
+      const reviews = files.flatMap((file) => parseGuardianReviews(file, log));
+      const messages = [question(turnId), ...callMessage("call", turnId, "cmd")];
+      const { byStep, unmatched } = assignReviews(
+        buildTurns(messages), messages, reviews, { hasSiblingSegments: true },
+      );
+      expect([...byStep.values()].flat().map((r) => r.outcome)).toEqual([outcome]);
+      expect(unmatched.map((r) => r.rationale)).toEqual(
+        turnId === "B" ? ["unlinked"] : [],
+      );
+    }
+  });
+
+  it("uses parent timestamps without letting merged child calls widen the window", () => {
+    const messages = [
+      question("B"),
+      ...callMessage("call", "B", "git diff", undefined, {
+        callTs: 5_000,
+        resultTs: 5_400,
+      }),
+      ...callMessage("call", "sub:child:A", "git status", undefined, {
+        callTs: 1_000,
+        resultTs: 1_300,
+      }).map((message) => ({ ...message, sourcePath: "/child.jsonl" })),
+    ];
+    const reviews = parseGuardianReviews(reviewSession("guardian"), [
+      actionRequest({ call_id: "call" }, undefined, 1_200),
+      verdict({ outcome: "allow" }),
+      actionRequest({ call_id: "call" }, undefined, 5_200),
+      verdict({ outcome: "deny" }),
+    ]);
+    const turns = buildTurns(messages);
+    const { byStep, unmatched } = assignReviews(turns, messages, reviews, {
+      hasSiblingSegments: true,
+    });
+    expect(byStep.get(turns[0].steps[0].id)).toEqual([reviews[1]]);
+    expect(byStep.size).toBe(1);
+    expect(unmatched).toEqual([]);
+  });
+
+  it("keeps only this segment's unlinked verdict when it has no tool steps", () => {
+    const messages = [question("B")];
+    const reviews = parseGuardianReviews(reviewSession("guardian"), [
+      actionRequest({ command: "git status" }, "A"),
+      verdict({ outcome: "allow" }),
+      actionRequest({ command: "git diff" }, "B"),
+      verdict({ outcome: "deny" }),
+    ]);
+    const { unmatched } = assignReviews(buildTurns(messages), messages, reviews, {
+      hasSiblingSegments: true,
+    });
+    expect(unmatched).toEqual([reviews[1]]);
   });
 });
 

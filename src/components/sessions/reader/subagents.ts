@@ -1,5 +1,5 @@
 import type { SessionBlock, SessionMessage, SessionMeta } from "@/types";
-import { getSubagentLabel } from "../utils";
+import { getSessionKey, getSessionLineageKey, getSubagentLabel } from "../utils";
 import { messageGroups, type SessionTurn, type ToolStep } from "./turns";
 
 /** 合并到父会话阅读页的一份子代理会话。 */
@@ -7,6 +7,27 @@ export interface SubagentTranscript {
   session: SessionMeta;
   messages: SessionMessage[];
 }
+
+/** Keep the logical agent count separate from the files that make up its transcript. */
+export function groupSubagentSegments(subagents: SessionMeta[]) {
+  const groups = new Map<string, SessionMeta[]>();
+  for (const agent of subagents) {
+    const key = getSessionLineageKey(agent);
+    const group = groups.get(key);
+    if (group) group.push(agent);
+    else groups.set(key, [agent]);
+  }
+  for (const group of groups.values()) {
+    group.sort((a, b) =>
+      (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity) ||
+      getSessionKey(a).localeCompare(getSessionKey(b)),
+    );
+  }
+  return [...groups.values()];
+}
+
+export const segmentLabel = (child: SessionMeta, index: number, count: number) =>
+  getSubagentLabel(child) + (count > 1 ? ` (${index + 1}/${count})` : "");
 
 const isInitialization = (message: SessionMessage) => {
   const id = message.id ?? "";
@@ -22,17 +43,22 @@ const startTime = (messages: SessionMessage[], session: SessionMeta) =>
 const withSource = (
   messages: SessionMessage[],
   session: SessionMeta,
+  scope: string,
 ): SessionMessage[] =>
   messages
     .filter((message) => !isInitialization(message))
     .map((message) => ({
       ...message,
-      // Native turn ids repeat across files; scope them to this child session.
+      // Version groups and tool/turn ids can repeat in a continuation file.
+      // Calls are paired within a turn, so distinct turn keys isolate them too.
+      versionGroup: message.versionGroup
+        ? `sub:${scope}:${message.versionGroup}`
+        : undefined,
       // Antigravity subagents have no user turns, so they need a stable synthetic
       // turn id or their steps would be folded into the parent's last turn.
       turnId: message.turnId
-        ? `sub:${session.sessionId}:${message.turnId}`
-        : `sub:${session.sessionId}:all`,
+        ? `sub:${scope}:${message.turnId}`
+        : `sub:${scope}:all`,
       sourcePath: session.sourcePath,
     }));
 
@@ -89,15 +115,21 @@ export function mergeSubagentMessages(
   parent: SessionMessage[],
   subagents: SubagentTranscript[],
 ): SessionMessage[] {
-  const segments = subagents
-    .filter((subagent) => subagent.session.sourcePath)
-    .map((subagent) => {
-      const messages = withSource(subagent.messages, subagent.session);
+  const files = new Map(
+    subagents.filter(({ session }) => session.sourcePath)
+      .map(({ session, messages }) => [getSessionKey(session), { session, messages }] as const),
+  );
+  const agentGroups = groupSubagentSegments([...files.values()].map(({ session }) => session));
+  const segments = agentGroups
+    .flatMap((group) => group.map((session, index) => {
+      const key = getSessionKey(session);
+      const scope = group.length > 1 ? key : session.sessionId;
+      const messages = withSource(files.get(key)!.messages, session, scope);
       return {
-        start: startTime(messages, subagent.session),
-        messages: withHeader(messages, getSubagentLabel(subagent.session)),
+        start: startTime(messages, session),
+        messages: withHeader(messages, segmentLabel(session, index, group.length)),
       };
-    })
+    }))
     .filter((segment) => segment.messages.length > 0)
     .sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity));
 
@@ -140,8 +172,9 @@ export function assignSubagents(
   const byStep = new Map<string, SessionMeta>();
   const counts = new Map<number, number>();
   if (subagents.length === 0) return { byStep, counts };
+  const parents = turns.filter((turn) => !turn.sourcePath);
   const calls: { step: ToolStep; turn: number }[] = [];
-  for (const turn of turns) {
+  for (const turn of parents) {
     for (const step of turn.steps) {
       if (
         step.kind === "tool" &&
@@ -153,7 +186,7 @@ export function assignSubagents(
     }
   }
   calls.sort((a, b) => a.step.messageIndex - b.step.messageIndex);
-  const children = [...subagents].sort(
+  const children = groupSubagentSegments(subagents).map((group) => group[0]).sort(
     (a, b) =>
       (a.createdAt ?? Number.MAX_SAFE_INTEGER) -
       (b.createdAt ?? Number.MAX_SAFE_INTEGER),
@@ -166,11 +199,11 @@ export function assignSubagents(
   });
   for (const child of children.slice(calls.length)) {
     const start = child.createdAt;
-    let turn = turns[0]?.index;
+    let turn = parents[0]?.index;
     if (start === undefined) {
-      turn = turns[turns.length - 1]?.index;
+      turn = parents[parents.length - 1]?.index;
     } else {
-      for (const candidate of turns) {
+      for (const candidate of parents) {
         if (candidate.ts === undefined || candidate.ts > start) break;
         turn = candidate.index;
       }

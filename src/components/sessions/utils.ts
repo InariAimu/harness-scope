@@ -118,17 +118,26 @@ export function buildSessionLineage(sessions: SessionMeta[]): SessionLineage {
   }
   const descendants = (session: SessionMeta) => {
     const result: SessionMeta[] = [];
-    const seen = new Set<string>();
+    // A logical thread can span several files. Keep all files, but expand
+    // its children only once and never follow a cycle back to the root.
+    const rootKey = getSessionLineageKey(session);
+    const seenFiles = new Set<string>();
+    const expanded = new Set<string>();
     const walk = (key: string) => {
+      if (expanded.has(key)) return;
+      expanded.add(key);
+      const next = new Set<string>();
       for (const child of children.get(key) ?? []) {
         const childKey = getSessionLineageKey(child);
-        if (seen.has(childKey)) continue;
-        seen.add(childKey);
+        const fileKey = getSessionKey(child);
+        if (childKey === rootKey || seenFiles.has(fileKey)) continue;
+        seenFiles.add(fileKey);
         result.push(child);
-        walk(childKey);
+        next.add(childKey);
       }
+      next.forEach(walk);
     };
-    walk(getSessionLineageKey(session));
+    walk(rootKey);
     return result;
   };
   return { roots, children, descendants };
@@ -179,6 +188,52 @@ export function filterChildrenForSegment(
     if (created === undefined) return true;
     if (start !== undefined && created < start) return false;
     if (end !== undefined && created >= end) return false;
+    return true;
+  });
+}
+
+/**
+ * 删除以文件为单位，不能复用阅读页对未知时间的宽松归属。
+ * 同一父线程分段时，Guardian 文件可能混有多段记录；也不能
+ * 顺着别段的子代理，把恰好在本段启动的孙会话删掉。
+ */
+export function getDeletableDescendants(
+  target: SessionMeta,
+  all: readonly SessionMeta[],
+  lineage: SessionLineage,
+): SessionMeta[] {
+  const segments = getSessionSegments(target, all);
+  const index = segments.findIndex((s) => getSessionKey(s) === getSessionKey(target));
+  if (index < 0) return [];
+  const children = lineage.descendants(target);
+  if (segments.length === 1) return children.filter(canDeleteSession);
+
+  const starts = segments.map((s) => s.createdAt ?? NaN);
+  if (starts.some((t, i) => !Number.isFinite(t) || (i > 0 && t <= starts[i - 1]))) {
+    return [];
+  }
+  const start = starts[index];
+  const end = starts[index + 1] ?? Infinity;
+  // 任一文件归属不明确，就保留该逻辑子会话的所有分段和后代。
+  const excluded = new Set<string>();
+  for (const child of children) {
+    const created = child.createdAt ?? NaN;
+    const last = child.lastActiveAt ?? created;
+    if (
+      !canDeleteSession(child) || isReviewSession(child) ||
+      !Number.isFinite(created) || created < start || created >= end ||
+      !Number.isFinite(last) || last < created || last >= end
+    ) {
+      excluded.add(getSessionLineageKey(child));
+    }
+  }
+  // descendants 按父先子后遍历，仅接受父链也在删除范围内的文件。
+  const included = new Set([getSessionLineageKey(target)]);
+  return children.filter((child) => {
+    const key = getSessionLineageKey(child);
+    const parent = child.providerId + ":" + child.parentSessionId?.trim();
+    if (excluded.has(key) || !included.has(parent)) return false;
+    included.add(key);
     return true;
   });
 }

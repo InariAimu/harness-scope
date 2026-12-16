@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildSessionLineage,
   canDeleteSession,
+  getDeletableDescendants,
   deleteSessionTargets,
   filterChildrenForSegment,
   getSessionKey,
@@ -140,6 +141,44 @@ describe("session lineage", () => {
     expect(
       filterChildrenForSegment(seg2, all, [r1, r2]).map((item) => item.sessionId),
     ).toEqual(["g2"]);
+  });
+
+  it("only sends deletion requests for the selected segment's own subtree", async () => {
+    const a = { ...root, sourcePath: "/a", createdAt: 1000, canDelete: true };
+    const b = { ...a, sourcePath: "/b", createdAt: 5000 };
+    const aChild = { ...child, sourcePath: "/a-child", createdAt: 2000, canDelete: true };
+    const bChild = { ...aChild, sessionId: "b-child", sourcePath: "/b-child", createdAt: 5000 };
+    const late = { ...grandchild, createdAt: 6000, canDelete: true };
+    const review: SessionMeta = {
+      ...aChild, sessionId: "guardian", sessionKind: "review",
+      sourcePath: "/shared", lastActiveAt: 7000,
+    };
+    const all = [b, a, aChild, bChild, late, review];
+    const lineage = buildSessionLineage(all);
+    const targets = getDeletableDescendants(b, all, lineage);
+    expect(targets).toEqual([bChild]);
+    expect(planSessionDeletion(b, targets, false)).toEqual([b]);
+    const calls: string[] = [];
+    await deleteSessionTargets(planSessionDeletion(b, targets, true), async (args) => {
+      calls.push(args.sourcePath);
+    });
+    expect(calls).toEqual(["/b-child", "/b"]);
+    expect(getDeletableDescendants(a, all, lineage)).toEqual([aChild]);
+  });
+
+  it("keeps ambiguous children, shared reviews and split children spanning the boundary", () => {
+    const a = { ...root, createdAt: 1000 };
+    const b = { ...root, sourcePath: "/b", createdAt: 5000 };
+    const first = { ...child, canDelete: true, createdAt: 2000 };
+    const second = { ...first, sourcePath: "/child-2", createdAt: 6000 };
+    const unknown = { ...child, canDelete: true, sessionId: "unknown", sourcePath: "/u" };
+    const review = { ...unknown, sessionId: "g", subagentName: "guardian", sourcePath: "/g", createdAt: 6000 };
+    const all = [a, b, first, second, unknown, review];
+    const lineage = buildSessionLineage(all);
+    expect(getDeletableDescendants(a, all, lineage)).toEqual([]);
+    expect(getDeletableDescendants(b, all, lineage)).toEqual([]);
+    const only = [a, review];
+    expect(getDeletableDescendants(a, only, buildSessionLineage(only))).toEqual([review]);
   });
 
   it("stops cascade deletion before touching the parent when a child deletion fails", async () => {
