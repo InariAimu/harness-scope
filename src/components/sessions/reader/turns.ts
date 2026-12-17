@@ -128,6 +128,8 @@ export interface SessionTurn {
   index: number;
   firstMessageIndex: number;
   lastMessageIndex: number;
+  /** 合并子代理消息时，这一轮消息所在的原文件 */
+  sourcePath?: string;
   question?: TurnQuestion;
   /** 提问之前的事件（模型切换、压缩、斜杠命令…） */
   leadingEvents: TurnEvent[];
@@ -261,6 +263,9 @@ const groupMessages = (messages: SessionMessage[]) => {
   return groups;
 };
 
+/** 与 buildTurns 相同的分组边界，供合并子代理消息时定位插入点。 */
+export const messageGroups = groupMessages;
+
 const joinTexts = (blocks: SessionBlock[]) =>
   blocks
     .filter(hasText)
@@ -326,6 +331,7 @@ const buildTurn = (
     index: turnIndex,
     firstMessageIndex: start,
     lastMessageIndex: end,
+    sourcePath: messages[start]?.sourcePath,
     leadingEvents: [],
     steps: [],
     trailingEvents: [],

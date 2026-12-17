@@ -37,6 +37,7 @@ import { HoverTip } from "@/components/ui/hover-tip";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { fieldClass } from "@/components/ui/input";
 import { useSessionUsageSummary } from "@/lib/query/usage";
+import { isEntirelyUnpriced } from "@/lib/providerAccounts";
 import { DRAG_REGION_ATTR } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import type { SessionMeta, TurnIndex } from "@/types";
@@ -52,9 +53,11 @@ import {
   canDeleteSession,
   formatClock,
   formatShortDateTime,
+  getSessionKey,
   isSessionAppId,
 } from "../utils";
 import { useReaderT } from "./i18n";
+import { groupSubagentSegments, segmentLabel } from "./subagents";
 import { PathChip } from "./PathChip";
 import { formatDuration } from "./toolSummary";
 import type { ReaderFilter } from "./turns";
@@ -72,6 +75,7 @@ export interface SessionReaderHeaderProps {
   hasPrev: boolean;
   hasNext: boolean;
   canCopyMarkdown: boolean;
+  hasSubagents?: boolean;
   includeThinking: boolean;
   onIncludeThinkingChange: (value: boolean) => void;
   onPrev: () => void;
@@ -94,6 +98,7 @@ export const SessionReaderHeader = memo(function SessionReaderHeader({
   hasPrev,
   hasNext,
   canCopyMarkdown,
+  hasSubagents = false,
   includeThinking,
   onIncludeThinkingChange,
   onPrev,
@@ -287,16 +292,20 @@ export const SessionReaderHeader = memo(function SessionReaderHeader({
           disabled={!canCopyMarkdown}
           onSelect={onCopyMarkdown}
         >
-          {t("sessionManager.copyAsMarkdown", {
-            defaultValue: "复制整段为 Markdown",
-          })}
+          {hasSubagents
+            ? t("sessionManager.copyAsMarkdownWithSubagents", {
+                defaultValue: "复制整段为 Markdown（含子代理）",
+              })
+            : t("sessionManager.copyAsMarkdown", {
+                defaultValue: "复制整段为 Markdown",
+              })}
         </DropdownMenuItem>
         <DropdownMenuItem
           className={sessionMenuItemClass}
           disabled={!canCopyMarkdown}
           onSelect={onExportMarkdown}
         >
-          {rt("exportMarkdown")}
+          {hasSubagents ? rt("exportMarkdownWithSubagents") : rt("exportMarkdown")}
         </DropdownMenuItem>
         <DropdownMenuCheckboxItem
           // 左边留出勾选标记的位置，避免和文字重叠
@@ -472,6 +481,11 @@ export interface FindState {
 
 export interface SessionReaderToolbarProps {
   session: SessionMeta;
+  /** 关联的子代理 / 审核会话 ID，用量统计一并汇总 */
+  childSessionIds?: string[];
+  /** 可从父会话打开的子代理 */
+  subagents?: SessionMeta[];
+  onOpenSubagent?: (session: SessionMeta) => void;
   failed: boolean;
   /** 轮次索引（提问目录、次数统计） */
   turnIndex: TurnIndex[];
@@ -508,20 +522,33 @@ const Sep = () => (
  * 这个会话的总 Token 和 API 价花费，口径同用量统计（会话日志导入的用量）。
  * 没导入过（扫描关着、超过 30 天被汇总、应用没有用量来源）时不显示。
  */
-function SessionUsageSummary({ session }: { session: SessionMeta }) {
+function SessionUsageSummary({
+  session,
+  childSessionIds = [],
+}: {
+  session: SessionMeta;
+  childSessionIds?: string[];
+}) {
   const tokens = useUsageNumberFormat();
-  const { t, i18n } = useTranslation();
+  const { i18n } = useTranslation();
   const { costMoney, usdHint } = useMoneyFormat();
   const rt = useReaderT();
   const { data } = useSessionUsageSummary(
     session.providerId,
     session.sessionId,
+    childSessionIds,
   );
   if (!data || data.totalRequests === 0) return null;
 
   const locale = getLocaleFromLanguage(getResolvedLang(i18n));
   const cost = parseFiniteNumber(data.totalCost);
-  const unpriced = (data.unpricedCount ?? 0) > 0;
+  const unpricedCount = data.unpricedCount ?? 0;
+  const allUnpriced = isEntirelyUnpriced(data);
+  const unpricedLabel =
+    unpricedCount > 0
+      ? rt("usage.unpricedCount", { count: fmtInt(unpricedCount, locale) })
+      : null;
+  const showCost = !allUnpriced && cost !== null;
   return (
     <>
       <Sep />
@@ -536,12 +563,20 @@ function SessionUsageSummary({ session }: { session: SessionMeta }) {
         })}
       >
         {rt("usage.tokens", { tokens: tokens(data.realTotalTokens) })}
-        {(unpriced || cost !== null) && (
+        {(showCost || unpricedLabel) && (
           <>
             {" · "}
-            <span title={unpriced ? undefined : usdHint(cost)}>
-              {unpriced ? t("usage.unpriced") : costMoney(cost, 2, data.costConverted)}
-            </span>
+            {showCost && (
+              <span title={usdHint(cost)}>
+                {costMoney(cost, 2, data.costConverted)}
+              </span>
+            )}
+            {showCost && unpricedLabel && " "}
+            {unpricedLabel && (
+              <span className="text-fg-3">
+                {showCost ? `(${unpricedLabel})` : unpricedLabel}
+              </span>
+            )}
           </>
         )}
       </span>
@@ -551,6 +586,9 @@ function SessionUsageSummary({ session }: { session: SessionMeta }) {
 
 export const SessionReaderToolbar = memo(function SessionReaderToolbar({
   session,
+  childSessionIds = [],
+  subagents = [],
+  onOpenSubagent,
   failed,
   turnIndex,
   messageCount,
@@ -580,6 +618,7 @@ export const SessionReaderToolbar = memo(function SessionReaderToolbar({
     session.createdAt,
     session.lastActiveAt,
   );
+  const agentGroups = groupSubagentSegments(subagents);
   const toolCount = turnIndex.reduce((sum, item) => sum + item.stepCount, 0);
 
   return (
@@ -651,7 +690,41 @@ export const SessionReaderToolbar = memo(function SessionReaderToolbar({
               </span>
             </>
           )}
-          <SessionUsageSummary session={session} />
+          <SessionUsageSummary
+            session={session}
+            childSessionIds={childSessionIds}
+          />
+          {subagents.length > 0 && onOpenSubagent && (
+            <>
+              <Sep />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-control px-1.5 py-0.5 text-caption text-action-text transition-colors hover:bg-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {rt("subagentList", { count: agentGroups.length })}
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="start"
+                  className="w-[240px] rounded-panel p-1 shadow-v7-md"
+                >
+                  {agentGroups.flatMap((group) =>
+                    group.map((child, index) => (
+                      <DropdownMenuItem
+                        key={getSessionKey(child)}
+                        className={sessionMenuItemClass}
+                        onSelect={() => onOpenSubagent(child)}
+                      >
+                        {segmentLabel(child, index, group.length)}
+                      </DropdownMenuItem>
+                    )),
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </>
+          )}
         </div>
 
         {!failed && (
@@ -722,10 +795,20 @@ export const SessionReaderToolbar = memo(function SessionReaderToolbar({
                 </DropdownMenuCheckboxItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            <HoverTip content={rt("exportMarkdown")}>
+            <HoverTip
+              content={
+                subagents.length > 0
+                  ? rt("exportMarkdownWithSubagents")
+                  : rt("exportMarkdown")
+              }
+            >
               <button
                 type="button"
-                aria-label={rt("exportMarkdown")}
+                aria-label={
+                  subagents.length > 0
+                    ? rt("exportMarkdownWithSubagents")
+                    : rt("exportMarkdown")
+                }
                 disabled={turnIndex.length === 0}
                 onClick={onExportMarkdown}
                 className={cn(readerIconButton, "h-8 w-8")}

@@ -19,6 +19,8 @@ export interface SessionTimelineProps {
   expanded: boolean;
   /** 折叠态下没列出的失败步骤数（超过 5 条时） */
   hiddenFailures: number;
+  /** 本轮关联的子代理数量 */
+  subagentCount?: number;
   /** 这一轮没有最终回复（且没中断） */
   noFinal: boolean;
   onToggle: (turnKey: string, expanded: boolean) => void;
@@ -36,6 +38,7 @@ export const SessionTimeline = memo(function SessionTimeline({
   stepTotal,
   expanded,
   hiddenFailures,
+  subagentCount = 0,
   noFinal,
   onToggle,
   onCopyTurn,
@@ -53,6 +56,12 @@ export const SessionTimeline = memo(function SessionTimeline({
     parts.push({
       key: "files",
       text: rt("summaryFiles", { count: summary.filesChanged }),
+    });
+  }
+  if (subagentCount > 0) {
+    parts.push({
+      key: "subagents",
+      text: rt("summarySubagents", { count: subagentCount }),
     });
   }
   if (summary.errorCount > 0) {

@@ -392,6 +392,9 @@ impl HarnessAdapter for CopliotDeprecated {
             last_active_at: last,
             source_path: Some(path.to_string_lossy().into_owned()),
             resume_command: None,
+            parent_session_id: None,
+            subagent_name: None,
+            session_kind: crate::model::SessionKind::Root,
             can_delete: false,
         })
     }

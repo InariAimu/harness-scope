@@ -16,7 +16,7 @@ fn engine(dir: &std::path::Path, zone: &str) -> Engine {
     }
     e
 }
-fn add(e: &Engine, id: &str, at: i64, harness: &str) {
+fn add_session(e: &Engine, id: &str, at: i64, harness: &str, session: &str) {
     let s = e.lock().unwrap();
     s.upsert(
         UsageRecord {
@@ -29,7 +29,7 @@ fn add(e: &Engine, id: &str, at: i64, harness: &str) {
             revision: 1,
             harness: harness.into(),
             parser_version: "test".into(),
-            session_id: Some("session".into()),
+            session_id: Some(session.into()),
             native_event_id: Some(id.into()),
             occurred_at: at,
             model: "fixture".into(),
@@ -56,6 +56,9 @@ fn add(e: &Engine, id: &str, at: i64, harness: &str) {
         "synthetic",
     )
     .unwrap();
+}
+fn add(e: &Engine, id: &str, at: i64, harness: &str) {
+    add_session(e, id, at, harness, "session");
 }
 fn query(e: &Engine, kind: &str, start: i64, end: i64, harness: &str) -> Value {
     e.execute(
@@ -133,6 +136,68 @@ fn check_totals(rows: &[Value], summary: &Value) {
             .parse::<rust_decimal::Decimal>()
             .unwrap()
     );
+}
+
+#[test]
+fn session_ids_filter_aggregates_parent_and_subagent_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), "Asia/Shanghai");
+    let start = ts("2026-10-22T00:00:00+08:00");
+    let end = start + 86400;
+    add_session(&e, "parent", start, "codex", "parent");
+    add_session(&e, "child", start + 1, "codex", "child");
+    add_session(&e, "other", start + 2, "codex", "other");
+
+    // 1. No subagents: single parent session ID.
+    let parent_only = e
+        .execute(
+            "usage_query",
+            json!({
+                "kind": "summary",
+                "scope": "local",
+                "startDate": start,
+                "endDate": end,
+                "appType": "codex",
+                "sessionIds": ["parent"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(parent_only["totalRequests"], 1);
+    assert_eq!(parent_only["realTotalTokens"], 19);
+
+    // 2. Subagent with imported usage: parent + child aggregated together.
+    let with_child = e
+        .execute(
+            "usage_query",
+            json!({
+                "kind": "summary",
+                "scope": "local",
+                "startDate": start,
+                "endDate": end,
+                "appType": "codex",
+                "sessionIds": ["parent", "child"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(with_child["totalRequests"], 2);
+    assert_eq!(with_child["realTotalTokens"], 38);
+
+    // 3. Subagent whose usage has not been imported yet: parent usage is still returned.
+    let with_unimported_child = e
+        .execute(
+            "usage_query",
+            json!({
+                "kind": "summary",
+                "scope": "local",
+                "startDate": start,
+                "endDate": end,
+                "appType": "codex",
+                "sessionIds": ["parent", "unimported-child"]
+            }),
+        )
+        .unwrap();
+    assert_eq!(with_unimported_child["totalRequests"], 1);
+    assert_eq!(with_unimported_child["realTotalTokens"], 19);
 }
 
 #[test]

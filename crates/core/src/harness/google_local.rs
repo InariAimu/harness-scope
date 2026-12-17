@@ -142,6 +142,9 @@ pub(super) fn session(harness: &str, path: &Path, values: &[Value]) -> Option<Se
         source_path: Some(path.to_string_lossy().into()),
         resume_command: None,
         can_delete: false,
+        parent_session_id: None,
+        subagent_name: None,
+        session_kind: crate::model::SessionKind::Root,
     })
 }
 

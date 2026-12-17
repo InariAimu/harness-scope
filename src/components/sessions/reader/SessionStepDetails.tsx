@@ -4,7 +4,7 @@ import { ChevronRight } from "lucide-react";
 import { useBlockContent } from "@/lib/query/sessions";
 import { cn } from "@/lib/utils";
 import type { ContentRef, ToolCallBlock, ToolStatus } from "@/types";
-import { highlightText } from "../utils";
+import { highlightText, getSubagentLabel } from "../utils";
 import type { AgentReaderStyle } from "./agentStyles";
 import { useReaderContext } from "./context";
 import { useReaderT } from "./i18n";
@@ -12,6 +12,8 @@ import { PathChip } from "./PathChip";
 import { SessionCodeBlock } from "./SessionCodeBlock";
 import { buildInputDiff, SessionDiff } from "./SessionDiff";
 import { SessionImageGrid } from "./SessionImage";
+import { summarizeReviews } from "./reviews";
+import { SecurityReviewCards } from "./SecurityReview";
 import { isFailureStatus, shortenPath } from "./toolSummary";
 import type { ToolStep } from "./turns";
 
@@ -355,9 +357,13 @@ export const SessionStepDetails = memo(function SessionStepDetails({
   label,
 }: SessionStepDetailsProps) {
   const rt = useReaderT();
-  const { projectDir } = useReaderContext();
+  const { projectDir, subagentForStep, reviewForStep, onOpenSubagent } =
+    useReaderContext();
   const { call, result, status } = step;
   const failure = isFailureStatus(status);
+  const child = subagentForStep?.(step.id);
+  const reviews = reviewForStep?.(step.id);
+  const summary = reviews ? summarizeReviews(reviews) : undefined;
 
   const command = call?.kind === "shell" ? fullCommand(call) : null;
   const showCommand = Boolean(command && command.trim() !== call?.title.trim());
@@ -414,6 +420,15 @@ export const SessionStepDetails = memo(function SessionStepDetails({
             : "ps-6",
       )}
     >
+      {summary && reviews && (
+        <Section
+          label={rt("securityReview")}
+          collapsible
+          defaultOpen={summary.outcome === "deny"}
+        >
+          <SecurityReviewCards reviews={reviews} />
+        </Section>
+      )}
       {showCommand && command && (
         <SessionCodeBlock code={command} language="sh" className="my-0" />
       )}
@@ -447,6 +462,16 @@ export const SessionStepDetails = memo(function SessionStepDetails({
           <span>{rt("output")}</span>
           <PathChip path={result.savedPath} projectDir={projectDir} />
         </div>
+      )}
+      {child && onOpenSubagent && (
+        <button
+          type="button"
+          onClick={() => onOpenSubagent(child)}
+          className={cn(linkButton, "inline-flex items-center gap-1")}
+        >
+          {rt("openSubagent", { name: getSubagentLabel(child) })}
+          <ChevronRight aria-hidden className="h-3 w-3" />
+        </button>
       )}
     </div>
   );

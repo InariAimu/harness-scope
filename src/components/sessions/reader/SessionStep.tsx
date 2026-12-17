@@ -11,6 +11,7 @@ import { SessionEventRow } from "./SessionEventRow";
 import { SessionImage } from "./SessionImage";
 import { SessionNoteRow } from "./SessionNoteRow";
 import { SessionStepDetails } from "./SessionStepDetails";
+import { SecurityReviewBadge } from "./SecurityReview";
 import { SessionThinkingRow } from "./SessionThinkingRow";
 import {
   formatMergedTitle,
@@ -86,7 +87,8 @@ const ToolRow = memo(function ToolRow({
   onToggle,
 }: ToolRowProps) {
   const rt = useReaderT();
-  const { style, projectDir, searchQuery } = useReaderContext();
+  const { style, projectDir, searchQuery, reviewForStep } = useReaderContext();
+  const reviews = step.kind === "tool" ? reviewForStep?.(step.id) : undefined;
   const title = useMemo(
     () =>
       step.kind === "merged"
@@ -129,6 +131,7 @@ const ToolRow = memo(function ToolRow({
           </span>
         )}
         <span className="ms-auto flex shrink-0 items-center gap-1.5 ps-2">
+          {reviews && <SecurityReviewBadge reviews={reviews} />}
           {failure && (
             <span className={cn("font-medium", TONE_CLASS[meta.tone])}>
               {statusText}

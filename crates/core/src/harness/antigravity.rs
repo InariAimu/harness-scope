@@ -400,15 +400,51 @@ impl HarnessAdapter for Antigravity {
         let Ok(db) = open(&summary) else {
             return;
         };
+        let mut columns = Vec::new();
+        if let Ok(mut stmt) = db.prepare("PRAGMA table_info(conversation_summaries)") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                columns.extend(rows.flatten());
+            }
+        }
+        let has = |name: &str| columns.iter().any(|column| column == name);
+        let sql = format!(
+            "SELECT title,{},{},{} FROM conversation_summaries WHERE conversation_id=?1",
+            if has("agent_name") {
+                "agent_name"
+            } else {
+                "NULL"
+            },
+            if has("parent_conversation_id") {
+                "parent_conversation_id"
+            } else {
+                "NULL"
+            },
+            if has("nesting_depth") {
+                "COALESCE(nesting_depth,0)"
+            } else {
+                "0"
+            },
+        );
         for s in sessions {
-            if let Ok(title) = db.query_row(
-                "SELECT title FROM conversation_summaries WHERE conversation_id=?1",
-                [&s.session_id],
-                |r| r.get::<_, String>(0),
-            ) {
-                if !title.is_empty() {
-                    s.title = Some(title);
-                }
+            let Ok((title, agent, parent, depth)) = db.query_row(&sql, [&s.session_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) else {
+                continue;
+            };
+            if let Some(title) = title.filter(|title| !title.is_empty()) {
+                s.title = Some(title);
+            }
+            if let Some(parent) = parent.filter(|parent| !parent.is_empty()) {
+                s.parent_session_id = Some(parent);
+                s.subagent_name = agent
+                    .filter(|agent| !agent.is_empty())
+                    .or_else(|| (depth > 0).then(|| "subagent".to_owned()));
+                s.session_kind = crate::model::SessionKind::Subagent;
             }
         }
     }

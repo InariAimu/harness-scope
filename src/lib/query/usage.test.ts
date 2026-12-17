@@ -3,9 +3,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { usageApi } from "@/lib/api/usage";
 import { setScope } from "@/lib/client";
 import { prefetchHarnessUsage, usageKeys } from "./usage";
-vi.mock("@/lib/api/usage", () => ({
-  usageApi: { getUsageTrends: vi.fn(), getRequestLogs: vi.fn(), getSpeedTrends: vi.fn(), getSpeedDaily: vi.fn() },
-}));
+vi.mock("@/lib/api/usage", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api/usage")>();
+  return {
+    ...actual,
+    usageApi: {
+      getUsageTrends: vi.fn(),
+      getRequestLogs: vi.fn(),
+      getSpeedTrends: vi.fn(),
+      getSpeedDaily: vi.fn(),
+    },
+  };
+});
 beforeEach(() => {
   setScope("local");
   vi.clearAllMocks();

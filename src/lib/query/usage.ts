@@ -5,7 +5,7 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import { usageApi } from "@/lib/api/usage";
+import { collectSessionUsageIds, usageApi } from "@/lib/api/usage";
 import { getScope } from "@/lib/client";
 import { resolveUsageRange } from "@/lib/usageRange";
 import { useUsageTimezone } from "./usageTimezone";
@@ -240,8 +240,13 @@ export const usageKeys = {
   detail: (requestId: string) =>
     [...usageKeys.all, "detail", requestId] as const,
   pricing: () => [...usageKeys.all, "pricing"] as const,
-  session: (appType: string, sessionId: string) =>
-    [...usageKeys.all, "session", appType, sessionId] as const,
+  session: (appType: string, sessionId: string, linkedSessionIds: string[] = []) =>
+    [
+      ...usageKeys.all,
+      "session",
+      appType,
+      ...collectSessionUsageIds(sessionId, linkedSessionIds),
+    ] as const,
   limits: (providerId: string, appType: string) =>
     [...usageKeys.all, "limits", providerId, appType] as const,
   script: (providerId: string, appType: string) =>
@@ -564,10 +569,17 @@ export function useSessionUsageLastSync(options?: UsageQueryOptions) {
 }
 
 /** 单个会话的用量汇总（会话阅读页头部），只数会话日志导入的行。 */
-export function useSessionUsageSummary(appType: string, sessionId: string) {
+export function useSessionUsageSummary(
+  appType: string,
+  sessionId: string,
+  linkedSessionIds: string[] = [],
+) {
+  const sessionIds = collectSessionUsageIds(sessionId, linkedSessionIds);
   return useQuery({
-    queryKey: usageKeys.session(appType, sessionId),
-    queryFn: () => usageApi.getSessionUsageSummary(appType, sessionId),
+    queryKey: usageKeys.session(appType, sessionId, linkedSessionIds),
+    queryFn: () =>
+      usageApi.getSessionUsageSummary(appType, sessionId, linkedSessionIds),
+    enabled: sessionIds.length > 0,
     refetchInterval: DEFAULT_REFETCH_INTERVAL_MS,
     refetchIntervalInBackground: false,
   });

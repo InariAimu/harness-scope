@@ -1,3 +1,5 @@
+export type SessionKind = "root" | "subagent" | "review";
+
 export interface SessionMeta {
   providerId: string;
   sessionId: string;
@@ -9,6 +11,12 @@ export interface SessionMeta {
   sourcePath?: string;
   resumeCommand?: string;
   canDelete?: boolean;
+  /** Parent conversation when this log is a subagent/review child. */
+  parentSessionId?: string | null;
+  /** Native subagent label (research, review, ...). None for roots and reviews. */
+  subagentName?: string | null;
+  /** Root conversation, spawned subagent, or Codex guardian review. */
+  sessionKind?: SessionKind | null;
 }
 
 // ─── 会话阅读页数据模型（对应 Rust session_manager/model.rs） ───
@@ -201,10 +209,14 @@ export interface SessionMessage {
   ts?: number;
   id?: string;
   turnId?: string;
+  /** Guardian reviews record the parent turn that triggered the audit. */
+  parentTurnId?: string;
   injected?: boolean;
   /** 旧后端 / 尚未迁移的解析器会省略 → 前端按 content 兜底 */
   blocks?: SessionBlock[];
   meta?: MessageMeta;
+  /** Reader-only origin for messages merged from a subagent source. */
+  sourcePath?: string;
 }
 
 export interface TurnIndex {

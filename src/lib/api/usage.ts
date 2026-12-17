@@ -24,6 +24,19 @@ const filters = (
   providerName?: string,
   model?: string,
 ) => ({ startDate, endDate, appType, providerName, model });
+export function collectSessionUsageIds(
+  sessionId: string,
+  linkedSessionIds: readonly string[] = [],
+): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const id of [sessionId, ...linkedSessionIds]) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
 export const usageApi = {
   hasUsage: () => query<boolean>("hasUsage"),
   getUsageSummary: (...args: Parameters<typeof filters>) =>
@@ -59,8 +72,16 @@ export const usageApi = {
     query<PaginatedLogs>("logs", { ...f, filters: f, page, pageSize }),
   getRequestDetail: (requestId: string) =>
     query<RequestLog>("detail", { requestId }),
-  getSessionUsageSummary: (appType: string, sessionId: string) =>
-    query<UsageSummary>("summary", { scope: "local", appType, sessionId }),
+  getSessionUsageSummary: (
+    appType: string,
+    sessionId: string,
+    linkedSessionIds?: string[],
+  ) =>
+    query<UsageSummary>("summary", {
+      scope: "local",
+      appType,
+      sessionIds: collectSessionUsageIds(sessionId, linkedSessionIds),
+    }),
   getSessionUsageLastSync: () => command<number | null>("last_scan"),
   syncSessionUsage: () => command<SessionSyncResult>("scan"),
   rebuildCodexUsage: () => command<SessionSyncResult>("rescan"),

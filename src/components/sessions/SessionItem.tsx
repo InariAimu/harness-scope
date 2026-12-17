@@ -32,6 +32,8 @@ export const sessionMenuItemClass = "h-8 rounded-control px-2.5 text-body";
 
 interface SessionItemProps {
   session: SessionMeta;
+  /** 合并到阅读页的子代理数量 */
+  subagentCount?: number;
   /** 选了「全部应用」时行首显示应用图标 */
   showAppIcon: boolean;
   /** 按时间模式在第二行先写项目目录名 */
@@ -55,6 +57,7 @@ interface SessionItemProps {
 
 export function SessionItem({
   session,
+  subagentCount = 0,
   showAppIcon,
   showDir,
   selectionMode,
@@ -185,6 +188,14 @@ export function SessionItem({
           >
             {searchQuery ? highlightText(title, searchQuery) : title}
           </span>
+          {subagentCount > 0 && (
+            <span className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-border-strong px-1.5 text-badge text-fg-2">
+              {t("sessionManager.subagentCount", {
+                count: subagentCount,
+                defaultValue: "{{count}} 个子代理",
+              })}
+            </span>
+          )}
         </div>
         {hasMeta && (
           <div

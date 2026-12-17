@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { createElement } from "react";
 import type { AppId } from "@/lib/api";
-import type { SessionMeta } from "@/types";
+import type { SessionKind, SessionMeta } from "@/types";
 
 export const UNKNOWN_PROJECT_DIR_KEY = "__unknown_project_dir__";
 
@@ -65,6 +65,236 @@ export interface SessionTimeGroup {
 
 export const getSessionKey = (session: SessionMeta) =>
   `${session.providerId}:${session.sessionId}:${session.sourcePath ?? ""}`;
+
+/** 会话在父子关系里的稳定标识：同一应用内 sessionId 唯一。 */
+export const getSessionLineageKey = (session: SessionMeta) =>
+  `${session.providerId}:${session.sessionId}`;
+
+/** 会话类型；旧后端没有 sessionKind 时按父会话和 guardian 标签推断。 */
+export const getSessionKind = (session: SessionMeta): SessionKind => {
+  if (session.sessionKind) return session.sessionKind;
+  if (session.subagentName === "guardian") return "review";
+  return session.parentSessionId?.trim() ? "subagent" : "root";
+};
+
+export const isSubagentSession = (session: SessionMeta) =>
+  getSessionKind(session) === "subagent";
+
+export const isReviewSession = (session: SessionMeta) =>
+  getSessionKind(session) === "review";
+
+/** 子代理在 UI 上的名字：原生 agent 名 → 标题 → ID 前缀。 */
+export const getSubagentLabel = (session: SessionMeta) =>
+  session.subagentName?.trim() ||
+  session.title?.trim() ||
+  session.sessionId.slice(0, 8);
+
+export interface SessionLineage {
+  /** 没有父会话（或父会话不在当前列表里）的会话。 */
+  roots: SessionMeta[];
+  /** 直接子会话；键为 getSessionLineageKey(parent)。 */
+  children: Map<string, SessionMeta[]>;
+  /** 全部后代（递归），按列表原顺序。 */
+  descendants: (session: SessionMeta) => SessionMeta[];
+}
+
+/** 把平铺会话列表按 parentSessionId 组装成会话树。 */
+export function buildSessionLineage(sessions: SessionMeta[]): SessionLineage {
+  const keys = new Set(sessions.map(getSessionLineageKey));
+  const children = new Map<string, SessionMeta[]>();
+  const roots: SessionMeta[] = [];
+  for (const session of sessions) {
+    const parent = session.parentSessionId?.trim();
+    const parentKey = parent
+      ? `${session.providerId}:${parent}`
+      : undefined;
+    if (parentKey && parentKey !== getSessionLineageKey(session) && keys.has(parentKey)) {
+      const entries = children.get(parentKey);
+      if (entries) entries.push(session);
+      else children.set(parentKey, [session]);
+    } else {
+      roots.push(session);
+    }
+  }
+  const descendants = (session: SessionMeta) => {
+    const result: SessionMeta[] = [];
+    // A logical thread can span several files. Keep all files, but expand
+    // its children only once and never follow a cycle back to the root.
+    const rootKey = getSessionLineageKey(session);
+    const seenFiles = new Set<string>();
+    const expanded = new Set<string>();
+    const walk = (key: string) => {
+      if (expanded.has(key)) return;
+      expanded.add(key);
+      const next = new Set<string>();
+      for (const child of children.get(key) ?? []) {
+        const childKey = getSessionLineageKey(child);
+        const fileKey = getSessionKey(child);
+        if (childKey === rootKey || seenFiles.has(fileKey)) continue;
+        seenFiles.add(fileKey);
+        result.push(child);
+        next.add(childKey);
+      }
+      next.forEach(walk);
+    };
+    walk(rootKey);
+    return result;
+  };
+  return { roots, children, descendants };
+}
+
+/**
+ * 同一个 `(providerId, sessionId)` 可能因 Codex 续写/压缩分成多个 rollout 文件。
+ * 找出同线程的所有分段（按 `createdAt` 升序）。
+ */
+export function getSessionSegments(
+  session: SessionMeta,
+  allSessions: readonly SessionMeta[],
+): SessionMeta[] {
+  const lineageKey = getSessionLineageKey(session);
+  const segments = allSessions.filter(
+    (item) => getSessionLineageKey(item) === lineageKey,
+  );
+  if (segments.length <= 1) return segments;
+  return [...segments].sort((a, b) => {
+    const diff =
+      (a.createdAt ?? Number.MAX_SAFE_INTEGER) -
+      (b.createdAt ?? Number.MAX_SAFE_INTEGER);
+    if (diff !== 0) return diff;
+    return (a.sourcePath ?? "").localeCompare(b.sourcePath ?? "");
+  });
+}
+
+/**
+ * 当父线程拆成多个 rollout 分段文件时，按各分段的 `[createdAt, next.createdAt)` 窗口
+ * 把子会话（Guardian 审核 / 子代理）归到对应分段，避免后段打开时把前段的审核全当成「未关联」。
+ */
+export function filterChildrenForSegment(
+  session: SessionMeta,
+  allSessions: readonly SessionMeta[],
+  children: readonly SessionMeta[],
+): SessionMeta[] {
+  if (children.length === 0) return [];
+  const segments = getSessionSegments(session, allSessions);
+  if (segments.length <= 1) return [...children];
+  const targetKey = getSessionKey(session);
+  const index = segments.findIndex((item) => getSessionKey(item) === targetKey);
+  if (index < 0) return [...children];
+  const start = index === 0 ? -Infinity : segments[index].createdAt;
+  const end =
+    index + 1 < segments.length ? segments[index + 1].createdAt : Infinity;
+  return children.filter((child) => {
+    const created = child.createdAt;
+    if (created === undefined) return true;
+    if (start !== undefined && created < start) return false;
+    if (end !== undefined && created >= end) return false;
+    return true;
+  });
+}
+
+/**
+ * 删除以文件为单位，不能复用阅读页对未知时间的宽松归属。
+ * 同一父线程分段时，Guardian 文件可能混有多段记录；也不能
+ * 顺着别段的子代理，把恰好在本段启动的孙会话删掉。
+ */
+export function getDeletableDescendants(
+  target: SessionMeta,
+  all: readonly SessionMeta[],
+  lineage: SessionLineage,
+): SessionMeta[] {
+  const segments = getSessionSegments(target, all);
+  const index = segments.findIndex((s) => getSessionKey(s) === getSessionKey(target));
+  if (index < 0) return [];
+  const children = lineage.descendants(target);
+  if (segments.length === 1) return children.filter(canDeleteSession);
+
+  const starts = segments.map((s) => s.createdAt ?? NaN);
+  if (starts.some((t, i) => !Number.isFinite(t) || (i > 0 && t <= starts[i - 1]))) {
+    return [];
+  }
+  const start = starts[index];
+  const end = starts[index + 1] ?? Infinity;
+  // 任一文件归属不明确，就保留该逻辑子会话的所有分段和后代。
+  const excluded = new Set<string>();
+  for (const child of children) {
+    const created = child.createdAt ?? NaN;
+    const last = child.lastActiveAt ?? created;
+    if (
+      !canDeleteSession(child) || isReviewSession(child) ||
+      !Number.isFinite(created) || created < start || created >= end ||
+      // 子会话与续写分段同一时刻（例如整秒日志），不能据此认定归属。
+      (index > 0 && created === start) ||
+      !Number.isFinite(last) || last < created || last >= end
+    ) {
+      excluded.add(getSessionLineageKey(child));
+    }
+  }
+  // descendants 按父先子后遍历，仅接受父链也在删除范围内的文件。
+  const included = new Set([getSessionLineageKey(target)]);
+  return children.filter((child) => {
+    const key = getSessionLineageKey(child);
+    const parent = child.providerId + ":" + child.parentSessionId?.trim();
+    if (excluded.has(key) || !included.has(parent)) return false;
+    included.add(key);
+    return true;
+  });
+}
+
+/**
+ * 规划要删除的会话文件顺序：
+ * - 默认只删当前单会话；
+ * - 显式勾选级联时，先删最深层后代再删父会话，避免父会话先删掉而子会话中途失败留下孤儿。
+ */
+export function planSessionDeletion(
+  target: SessionMeta,
+  deletableDescendants: readonly SessionMeta[],
+  includeChildren: boolean,
+): SessionMeta[] {
+  if (!includeChildren || deletableDescendants.length === 0) {
+    return [target];
+  }
+  const seen = new Set<string>();
+  const ordered: SessionMeta[] = [];
+  for (const session of [...deletableDescendants].reverse()) {
+    const key = getSessionKey(session);
+    if (seen.has(key) || key === getSessionKey(target)) continue;
+    seen.add(key);
+    ordered.push(session);
+  }
+  ordered.push(target);
+  return ordered;
+}
+
+export interface SessionDeleteBatchResult {
+  deleted: SessionMeta[];
+  failed?: { session: SessionMeta; error: unknown };
+}
+
+/** 依次删除规划好的目标会话；任一失败立即停止并返回已删除清单。 */
+export async function deleteSessionTargets(
+  targets: readonly SessionMeta[],
+  removeOne: (args: {
+    providerId: string;
+    sessionId: string;
+    sourcePath: string;
+  }) => Promise<unknown>,
+): Promise<SessionDeleteBatchResult> {
+  const deleted: SessionMeta[] = [];
+  for (const session of targets) {
+    if (!session.sourcePath) continue;
+    try {
+      await removeOne({
+        providerId: session.providerId,
+        sessionId: session.sessionId,
+        sourcePath: session.sourcePath,
+      });
+      deleted.push(session);
+    } catch (error) {
+      return { deleted, failed: { session, error } };
+    }
+  }
+  return { deleted };
+}
 
 export const getSessionTime = (session: SessionMeta) =>
   session.lastActiveAt ?? session.createdAt ?? 0;

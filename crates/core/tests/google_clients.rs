@@ -628,6 +628,56 @@ fn desktop_adds_the_cli_once_and_preserves_manual_source_choices() {
 }
 
 #[test]
+fn subagent_conversation_metadata_links_parent_and_native_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("conversations");
+    std::fs::create_dir_all(&root).unwrap();
+    native_db(&root.join("parent.db"), "parent-session");
+    native_db(&root.join("child.db"), "child-session");
+    let summary = Connection::open(dir.path().join("conversation_summaries.db")).unwrap();
+    summary
+        .execute_batch(
+            "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT,agent_name TEXT,parent_conversation_id TEXT,nesting_depth INTEGER)",
+        )
+        .unwrap();
+    summary
+        .execute(
+            "INSERT INTO conversation_summaries VALUES(?1,?2,?3,?4,?5)",
+            params!["parent-session", "Parent title", "", "", 0],
+        )
+        .unwrap();
+    summary
+        .execute(
+            "INSERT INTO conversation_summaries VALUES(?1,?2,?3,?4,?5)",
+            params!["child-session", "", "research", "parent-session", 1],
+        )
+        .unwrap();
+    let e = Engine::open(&dir.path().join("scope.db")).unwrap();
+    configure(&e, vec![("antigravity", root.as_path())]);
+    let sessions = e.sessions().unwrap();
+    let parent = sessions
+        .iter()
+        .find(|session| session.session_id == "parent-session")
+        .unwrap();
+    assert_eq!(parent.parent_session_id, None);
+    assert_eq!(parent.subagent_name, None);
+    assert_eq!(
+        parent.session_kind,
+        harness_scope_core::model::SessionKind::Root
+    );
+    let child = sessions
+        .iter()
+        .find(|session| session.session_id == "child-session")
+        .unwrap();
+    assert_eq!(child.parent_session_id.as_deref(), Some("parent-session"));
+    assert_eq!(child.subagent_name.as_deref(), Some("research"));
+    assert_eq!(
+        child.session_kind,
+        harness_scope_core::model::SessionKind::Subagent
+    );
+}
+
+#[test]
 fn ide_and_cli_use_separate_summary_databases_and_import_wal_generations_once() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::open(&dir.path().join("scope.db")).unwrap();

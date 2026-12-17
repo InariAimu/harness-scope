@@ -16,7 +16,10 @@ import { ArrowDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OptionSelect } from "@/components/ui/option-select";
 import { messageVersionGroups, selectMessageVersions } from "./versions";
-import type { SessionTranscriptResult } from "@/lib/query/sessions";
+import {
+  useSessionTranscripts,
+  type SessionTranscriptResult,
+} from "@/lib/query/sessions";
 import { toast } from "@/lib/toast";
 
 import { sessionsApi } from "@/lib/api";
@@ -42,8 +45,11 @@ import {
   SessionReaderToolbar,
 } from "./SessionReaderHeader";
 import { SessionStep } from "./SessionStep";
+import { UnmatchedSecurityReviews } from "./SecurityReview";
 import { SessionTimeline } from "./SessionTimeline";
 import { isFailureStep } from "./toolSummary";
+import { assignReviews, parseGuardianReviews, type SecurityReview } from "./reviews";
+import { assignSubagents, mergeSubagentMessages } from "./subagents";
 import {
   buildTurnIndex,
   buildTurns,
@@ -74,6 +80,7 @@ const EMPTY_OVERRIDES: ReadonlyMap<string, boolean> = new Map();
 /** 会话标题：会话自带标题 → 第一条提问 → 项目目录名 → 会话 ID 前 8 位 */
 export const readerTitle = (session: SessionMeta, turns: TurnIndex[]) =>
   session.title?.trim() ||
+  session.subagentName?.trim() ||
   turns[0]?.questionPreview ||
   getBaseName(session.projectDir) ||
   session.sessionId.slice(0, 8);
@@ -132,6 +139,18 @@ const isEditableTarget = (target: EventTarget | null) => {
 
 export interface SessionReaderProps {
   session: SessionMeta;
+  /** 可进入的子代理会话 */
+  subagents?: SessionMeta[];
+  /** Codex guardian 审核会话，不当作子代理展示 */
+  reviews?: SessionMeta[];
+  /** 汇总页头用量时包含的全部关联会话 ID（含其他分段下的子会话） */
+  usageChildIds?: string[];
+  /** 当前会话是否只是同 sessionId 多段 rollout 中的一段 */
+  hasSiblingSegments?: boolean;
+  /** 从父会话进入子代理时显示返回入口 */
+  backToParent?: string;
+  /** 打开某个子代理的完整会话 */
+  onOpenSubagent?: (session: SessionMeta) => void;
   appName: string;
   transcript: SessionTranscriptResult;
   /** 列表的搜索词：阅读页里照样高亮 */
@@ -156,6 +175,12 @@ export interface SessionReaderProps {
  */
 export function SessionReader({
   session,
+  subagents = [],
+  reviews = [],
+  usageChildIds,
+  hasSiblingSegments = false,
+  backToParent,
+  onOpenSubagent,
   appName,
   transcript,
   listQuery,
@@ -215,10 +240,32 @@ export function SessionReader({
     [session.providerId],
   );
   const failed = transcript.isError;
+  // 子代理阅读页不展示它的初始化系统提示；父会话保持原样。
+  const subagentTranscripts = useSessionTranscripts(subagents);
+  const parentMessages = useMemo(
+    () =>
+      session.parentSessionId
+        ? transcript.messages.filter(
+            (message) => !message.id?.endsWith(":initialization"),
+          )
+        : transcript.messages,
+    [session.parentSessionId, transcript.messages],
+  );
+
+  const visibleMessages = useMemo(
+    () => mergeSubagentMessages(
+      parentMessages,
+      subagents.map((child, index) => ({
+        session: child,
+        messages: subagentTranscripts.messages[index] ?? [],
+      })),
+    ),
+    [parentMessages, subagents, subagentTranscripts.messages],
+  );
 
   // 流式数据每到一批就重建 turn；交给低优先级渲染，滚动和点击不被打断
-  const versionGroups = useMemo(() => messageVersionGroups(transcript.messages), [transcript.messages]);
-  const selectedMessages = useMemo(() => selectMessageVersions(transcript.messages, versionChoices), [transcript.messages, versionChoices]);
+  const versionGroups = useMemo(() => messageVersionGroups(visibleMessages), [visibleMessages]);
+  const selectedMessages = useMemo(() => selectMessageVersions(visibleMessages, versionChoices), [visibleMessages, versionChoices]);
   const messages = useDeferredValue(selectedMessages);
   const turns = useMemo(
     () => buildTurns(messages, { style }),
@@ -227,9 +274,34 @@ export function SessionReader({
   const localIndex = useMemo(() => buildTurnIndex(turns), [turns]);
   const headerTurns = transcript.header?.turns;
   const turnIndex =
-    headerTurns && headerTurns.length > 0 ? headerTurns : localIndex;
-  const model = useMemo(() => latestModel(messages), [messages]);
+    !session.parentSessionId && subagents.length === 0 && headerTurns && headerTurns.length > 0
+      ? headerTurns
+      : localIndex;
+  const model = useMemo(() => latestModel(parentMessages), [parentMessages]);
   const title = readerTitle(session, turnIndex);
+  const childSessionIds = useMemo(
+    () =>
+      usageChildIds ??
+      [...new Set([...subagents, ...reviews].map((child) => child.sessionId))].sort(),
+    [reviews, subagents, usageChildIds],
+  );
+  const reviewTranscripts = useSessionTranscripts(reviews);
+  const { byStep: reviewByStep, unmatched: unmatchedReviews } = useMemo(() => {
+    if (reviews.length === 0) {
+      return {
+        byStep: new Map<string, SecurityReview[]>(),
+        unmatched: [] as SecurityReview[],
+      };
+    }
+    const records = reviews.flatMap((review, index) =>
+      parseGuardianReviews(review, reviewTranscripts.messages[index] ?? []),
+    );
+    return assignReviews(turns, messages, records, { hasSiblingSegments });
+  }, [hasSiblingSegments, messages, reviewTranscripts.messages, reviews, turns]);
+  const { byStep: subagentByStep, counts: subagentCountByTurn } = useMemo(
+    () => assignSubagents(turns.filter((turn) => !turn.sourcePath), subagents),
+    [subagents, turns],
+  );
 
   const deferredFind = useDeferredValue(findOpen ? findQuery.trim() : "");
   const search = useMemo(
@@ -410,31 +482,63 @@ export function SessionReader({
     [appName, formatQuantity, includeThinking, rt, session.projectDir, style, t],
   );
 
+  const loadAllMessages = useCallback(async () => {
+    const [parent, ...children] = await Promise.all([
+      sessionsApi.getMessages(
+        session.providerId,
+        session.sourcePath!,
+        session.sessionId,
+      ),
+      ...subagents.map((child) =>
+        child.sourcePath
+          ? sessionsApi.getMessages(
+              child.providerId,
+              child.sourcePath,
+              child.sessionId,
+            )
+          : Promise.resolve<SessionMessage[]>([]),
+      ),
+    ]);
+    return mergeSubagentMessages(
+      parent,
+      subagents.map((child, index) => ({
+        session: child,
+        messages: children[index] ?? [],
+      })),
+    );
+  }, [session, subagents]);
+
   const copyTurn = useCallback(
     async (turnKey: string) => {
       try {
-        const full = await sessionsApi.getMessages(session.providerId, session.sourcePath!, session.sessionId);
+        const full = await loadAllMessages();
         const turn = buildTurns(selectMessageVersions(full, versionChoices), { style }).find((item) => item.key === turnKey);
         if (turn) onCopy(turnToMarkdown(turn, exportOptions), rt("turnCopied"));
       } catch (error) { toast.error(extractErrorMessage(error)); }
     },
-    [exportOptions, onCopy, rt, session, style, versionChoices],
+    [exportOptions, loadAllMessages, onCopy, rt, style, versionChoices],
   );
 
   const copyMarkdown = useCallback(async () => {
     try {
-      const full = await sessionsApi.getMessages(session.providerId, session.sourcePath!, session.sessionId);
+      const full = await loadAllMessages();
       onCopy(
         transcriptToMarkdown(title, buildTurns(selectMessageVersions(full, versionChoices), { style }), exportOptions),
-        t("sessionManager.markdownCopied", { defaultValue: "已复制整段对话（Markdown）" }),
+        subagents.length > 0
+          ? t("sessionManager.markdownCopiedWithSubagents", {
+              defaultValue: "已复制整段对话（含子代理，Markdown）",
+            })
+          : t("sessionManager.markdownCopied", {
+              defaultValue: "已复制整段对话（Markdown）",
+            }),
       );
     } catch (error) { toast.error(extractErrorMessage(error)); }
-  }, [exportOptions, onCopy, t, title, session, style, versionChoices]);
+  }, [exportOptions, loadAllMessages, onCopy, subagents.length, t, title, style, versionChoices]);
 
   const exportMarkdownFile = useCallback(async () => {
     const name = `${toFileName(title) || session.sessionId}.md`;
     try {
-      const full = await sessionsApi.getMessages(session.providerId, session.sourcePath!, session.sessionId);
+      const full = await loadAllMessages();
       const path = await sessionsApi.exportMarkdown(
         name,
         transcriptToMarkdown(title, buildTurns(selectMessageVersions(full, versionChoices), { style }), exportOptions),
@@ -443,7 +547,7 @@ export function SessionReader({
     } catch (error) {
       toast.error(rt("exportFailed", { error: extractErrorMessage(error) }));
     }
-  }, [exportOptions, rt, session, title, style, versionChoices]);
+  }, [exportOptions, loadAllMessages, rt, session, title, style, versionChoices]);
 
   const openFind = () => {
     setFindOpen(true);
@@ -479,16 +583,22 @@ export function SessionReader({
       style,
       appName,
       searchQuery: highlightQuery || undefined,
+      subagentForStep: (stepId: string) => subagentByStep.get(stepId),
+      reviewForStep: (stepId: string) => reviewByStep.get(stepId),
+      onOpenSubagent,
       onCopy,
     }),
     [
       appName,
       highlightQuery,
       onCopy,
+      onOpenSubagent,
+      reviewByStep,
       session.projectDir,
       session.providerId,
       session.sourcePath,
       style,
+      subagentByStep,
     ],
   );
 
@@ -509,7 +619,7 @@ export function SessionReader({
   const loadingFirst =
     !failed &&
     messages.length === 0 &&
-    (transcript.isLoading || transcript.isStreaming);
+    (transcript.isLoading || transcript.isStreaming || subagentTranscripts.isLoading);
   const progress =
     transcript.isStreaming || messages !== selectedMessages
       ? transcript.progress
@@ -557,9 +667,16 @@ export function SessionReader({
 
   const renderRow = (row: ReaderRow): ReactNode => {
     const content = renderRowContent(row);
-    return AGENT_ROW_KINDS.has(row.kind) && content
+    const rendered = AGENT_ROW_KINDS.has(row.kind) && content
       ? renderAgentRow(row, content)
       : content;
+    const sourcePath = turns[row.turn]?.sourcePath;
+    if (!rendered || !sourcePath || sourcePath === session.sourcePath) return rendered;
+    return (
+      <ReaderContext.Provider value={{ ...context, sourcePath }}>
+        {rendered}
+      </ReaderContext.Provider>
+    );
   };
 
   const renderRowContent = (row: ReaderRow): ReactNode => {
@@ -586,6 +703,7 @@ export function SessionReader({
               stepTotal={turn.steps.length}
               expanded={row.expanded}
               hiddenFailures={row.hiddenFailures}
+              subagentCount={subagentCountByTurn.get(row.turn) ?? 0}
               noFinal={!turn.final && !turn.aborted}
               onToggle={toggleTurn}
               onCopyTurn={copyTurn}
@@ -753,6 +871,7 @@ export function SessionReader({
           hasPrev={hasPrev}
           hasNext={hasNext}
           canCopyMarkdown={!failed && turns.length > 0}
+          hasSubagents={subagents.length > 0}
           includeThinking={includeThinking}
           onIncludeThinkingChange={setIncludeThinking}
           onPrev={onPrev}
@@ -763,11 +882,31 @@ export function SessionReader({
           onCopyMarkdown={copyMarkdown}
           onExportMarkdown={exportMarkdownFile}
           onOpenTerminalSettings={onOpenTerminalSettings}
-          onReload={onReload}
+          onReload={() => {
+            onReload();
+            void subagentTranscripts.refetch();
+            void reviewTranscripts.refetch();
+          }}
           onDelete={onDelete}
         />
+        {backToParent && (
+          <div className="flex shrink-0 items-center gap-2 border-b border-border px-6 py-1.5 text-caption text-fg-2">
+            <span>{rt("viewingSubagent")}</span>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={onBack}
+              className="rounded-[2px] text-action-text underline-offset-[3px] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {rt("backToParent", { title: backToParent })}
+            </button>
+          </div>
+        )}
         <SessionReaderToolbar
           session={session}
+          childSessionIds={childSessionIds}
+          subagents={subagents}
+          onOpenSubagent={onOpenSubagent}
           failed={failed}
           turnIndex={turnIndex}
           messageCount={messages.length}
@@ -799,6 +938,13 @@ export function SessionReader({
           onStepFind={stepFind}
           onExportMarkdown={exportMarkdownFile}
         />
+        {subagentTranscripts.isError && (
+          <div role="alert" className="flex items-center gap-2 px-6 py-1 text-caption text-danger-text">
+            {rt("subagentList", { count: subagents.length })} · {t("sessionManager.readFailed")}
+            <button type="button" onClick={() => void subagentTranscripts.refetch()}>{t("common.retry")}</button>
+          </div>
+        )}
+        <UnmatchedSecurityReviews reviews={unmatchedReviews} />
         {versionGroups.size > 0 && <details className="shrink-0 border-b border-border px-5 py-2 text-caption">
           <summary className="cursor-pointer">{t("scope.messageVersions")}</summary>
           <p className="my-2 text-fg-3">{t("scope.messageVersionsNote")}</p>

@@ -51,6 +51,9 @@ impl HarnessAdapter for Spy {
             source_path: Some(path.to_string_lossy().into()),
             resume_command: None,
             can_delete: false,
+            parent_session_id: None,
+            subagent_name: None,
+            session_kind: harness_scope_core::model::SessionKind::Root,
         }])
     }
     fn read_messages(&self, _: &Path, session: Option<&str>) -> anyhow::Result<Vec<Value>> {

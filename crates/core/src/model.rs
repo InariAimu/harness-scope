@@ -432,6 +432,19 @@ impl Default for Config {
     }
 }
 
+/// How a rollout relates to a root conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    #[default]
+    Root,
+    /// A spawned subagent/agent thread shown under its parent.
+    Subagent,
+    /// Codex guardian approval review. It audits planned actions but is not a
+    /// conversation the user can open as a subagent.
+    Review,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
@@ -446,6 +459,15 @@ pub struct Session {
     pub resume_command: Option<String>,
     #[serde(default)]
     pub can_delete: bool,
+    /// Parent conversation when this log is a subagent/review child.
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    /// Native subagent label (research, review, ...). None for roots and reviews.
+    #[serde(default)]
+    pub subagent_name: Option<String>,
+    /// Root, subagent, or guardian review.
+    #[serde(default)]
+    pub session_kind: SessionKind,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -185,6 +185,20 @@ impl Selection {
         if let Some(session) = args["sessionId"].as_str() {
             selection.equal("u.session_id", session);
         }
+        if let Some(ids) = filter["sessionIds"].as_array() {
+            let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
+            if !ids.is_empty() {
+                selection.sql.push_str(" AND u.session_id IN (");
+                for (index, id) in ids.iter().enumerate() {
+                    if index > 0 {
+                        selection.sql.push(',');
+                    }
+                    selection.sql.push('?');
+                    selection.params.push((*id).to_owned().into());
+                }
+                selection.sql.push(')');
+            }
+        }
         Ok(selection)
     }
     pub fn equal(&mut self, column: &str, value: &str) {
