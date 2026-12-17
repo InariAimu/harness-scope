@@ -267,7 +267,6 @@ const contextClueScore = (stepText: string, clues?: string[]) =>
     0,
   ) ?? 0;
 
-const REJECTED = /Rejected\(|unacceptable risk|This action was rejected/i;
 const RUNNING_CELL = /Script running with cell ID\s+([^\s'"]+)/i;
 const WAIT_CELL_ID = /["']?cell_id["']?\s*[:=]\s*["']([^"']+)["']/i;
 
@@ -279,7 +278,6 @@ interface IndexedToolStep {
   callTs?: number;
   endTs?: number;
   text: string;
-  rejected: boolean;
 }
 
 export interface AssignReviewsOptions {
@@ -290,30 +288,17 @@ export interface AssignReviewsOptions {
 const narrowByBestScore = (
   candidates: IndexedToolStep[],
   scoreOf: (step: IndexedToolStep) => number,
-  requirePositive: boolean,
 ): IndexedToolStep[] => {
   const scored = candidates.map((step) => ({ step, score: scoreOf(step) }));
   const best = Math.max(0, ...scored.map((entry) => entry.score));
-  if (best === 0) return requirePositive ? [] : candidates;
+  if (best === 0) return candidates;
   return scored
     .filter((entry) => entry.score === best)
     .map((entry) => entry.step);
 };
 
-const narrowByOutcome = (
-  candidates: IndexedToolStep[],
-  outcome: ReviewOutcome,
-): IndexedToolStep[] => {
-  if (candidates.length <= 1) return candidates;
-  if (outcome === "deny") {
-    const rejected = candidates.filter((step) => step.rejected);
-    if (rejected.length > 0) return rejected;
-  } else if (outcome === "allow") {
-    const nonRejected = candidates.filter((step) => !step.rejected);
-    if (nonRejected.length > 0) return nonRejected;
-  }
-  return candidates;
-};
+const isTimestamp = (value?: number): value is number =>
+  value !== undefined && Number.isFinite(value);
 
 const flattenToolSteps = (turn: SessionTurn): ToolStep[] =>
   turn.steps.flatMap((step) =>
@@ -325,17 +310,10 @@ const flattenToolSteps = (turn: SessionTurn): ToolStep[] =>
   );
 
 /**
- * 把审核记录配到父会话的工具步骤：
- * 1. 有可靠 `callId` 时只按 `callId` 精确配对（找不到或不唯一则记为「未关联」）；
- * 2. 限定在 guardian 记录的父 turn 内；若父会话已有 turnId 且对应 turn 内无步骤，
- *    不跨 turn 猜测；
- * 3. 优先按工具执行时间窗口 `[callTs, resultTs]` 精确框住审核请求时间 `requestedAt`
- *    （Codex 在工具调用执行并等待审批期间发出审核请求，可覆盖被预览截断的长 `exec` 脚本）；
- *    若同一毫秒窗口内有多个并行调用，再依次用命令前缀、上下文（justification/cwd）和
- *    `Rejected(...)` 一致性消歧；
- * 4. 没有可用时间窗口时退回严格命令前缀匹配（要求真正命中且唯一）；
- * 5. 只有命中唯一时才挂到对应步骤，其余一律放入 `unmatched` 展示为「未关联」，
- *    绝不按顺序硬挂到无关命令。
+ * 先排除其他分段和子代理，已知父 turn 时绝不跨 turn 匹配。
+ * 有 callId 只认范围内唯一的精确命中；无 callId 必须同时有父 turn 和
+ * 覆盖请求时间的工具执行窗口。并行调用只在窗口内用命令前缀和上下文消歧，
+ * 不凭审核结论或窗口外的同名命令猜测。仍然无法唯一定位的记录展示为「未关联」。
  */
 export function assignReviews(
   turns: SessionTurn[],
@@ -374,17 +352,20 @@ export function assignReviews(
               step.call?.inputPreview ?? "",
             ].join("\n"),
           ),
-          rejected: REJECTED.test(resultPreview),
         };
         if (rawName === "exec") {
           const running = RUNNING_CELL.exec(resultPreview);
           if (running?.[1]) {
             cellOwners.set(running[1], indexed);
           }
-        } else if (rawName === "wait" && resultTs !== undefined) {
+        } else if (rawName === "wait" && isTimestamp(resultTs)) {
           const waited = WAIT_CELL_ID.exec(step.call?.inputPreview ?? "");
           const owner = waited?.[1] ? cellOwners.get(waited[1]) : undefined;
-          if (owner && (owner.endTs === undefined || resultTs > owner.endTs)) {
+          if (
+            owner &&
+            owner.turnId === indexed.turnId &&
+            (owner.endTs === undefined || resultTs > owner.endTs)
+          ) {
             owner.endTs = resultTs;
           }
         }
@@ -392,13 +373,12 @@ export function assignReviews(
       }),
   );
   const turnIds = new Set<string>();
-  const hasTurnIds = steps.some((step) => Boolean(step.turnId));
   let segmentStartTs: number | undefined;
   let segmentEndTs: number | undefined;
   for (const message of messages) {
     if (message.sourcePath) continue;
     if (message.turnId) turnIds.add(message.turnId);
-    if (message.ts === undefined) continue;
+    if (!isTimestamp(message.ts)) continue;
     segmentStartTs =
       segmentStartTs === undefined
         ? message.ts
@@ -436,78 +416,43 @@ export function assignReviews(
   for (const review of reviews) {
     // 先判断分段再查 callId，避免其他分段的同名调用覆盖本段的结论。
     if (belongsToOtherSegment(review)) continue;
+    const scoped = review.parentTurnId
+      ? steps.filter((step) => step.turnId === review.parentTurnId)
+      : steps;
     if (review.callId) {
-      let idMatches = steps.filter((step) => step.callId === review.callId);
-      if (idMatches.length > 1 && review.parentTurnId) {
-        const sameTurn = idMatches.filter(
-          (step) => step.turnId === review.parentTurnId,
-        );
-        if (sameTurn.length > 0) idMatches = sameTurn;
-      }
+      const idMatches = scoped.filter((step) => step.callId === review.callId);
       if (idMatches.length === 1) attach(idMatches[0].id, review);
       else unmatched.push(review);
       continue;
     }
 
-    const scoped =
-      review.parentTurnId && hasTurnIds
-        ? steps.filter((step) => step.turnId === review.parentTurnId)
-        : steps;
-    if (scoped.length === 0) {
+    const { requestedAt } = review;
+    if (!review.parentTurnId || !isTimestamp(requestedAt)) {
       unmatched.push(review);
       continue;
     }
-
-    const allBracketed =
-      review.requestedAt !== undefined
-        ? scoped.filter(
-            (step) =>
-              step.callTs !== undefined &&
-              step.endTs !== undefined &&
-              step.callTs <= review.requestedAt! &&
-              review.requestedAt! <= step.endTs,
-          )
-        : [];
+    const allBracketed = scoped.filter(
+      (step) =>
+        isTimestamp(step.callTs) &&
+        isTimestamp(step.endTs) &&
+        step.callTs <= requestedAt &&
+        requestedAt <= step.endTs,
+    );
     // Background `exec` cells run across subsequent `wait` calls; prefer the owning
     // tool call over `wait` when both cover `requestedAt`.
     const nonWaitBracketed = allBracketed.filter(
       (step) => step.rawName !== "wait",
     );
-    const bracketed =
-      nonWaitBracketed.length > 0 ? nonWaitBracketed : allBracketed;
-
-    let top: IndexedToolStep[];
-    if (bracketed.length > 0) {
-      top = bracketed;
-      if (top.length > 1) {
-        top = narrowByBestScore(
-          top,
-          (step) => probeMatchLength(step.text, review.signature),
-          false,
-        );
-      }
-      if (top.length > 1) {
-        top = narrowByBestScore(
-          top,
-          (step) => contextClueScore(step.text, review.contextClues),
-          false,
-        );
-      }
-      top = narrowByOutcome(top, review.outcome);
-    } else {
-      top = narrowByBestScore(
-        scoped,
-        (step) => probeMatchLength(step.text, review.signature),
-        true,
+    let top = nonWaitBracketed.length > 0 ? nonWaitBracketed : allBracketed;
+    if (top.length > 1) {
+      top = narrowByBestScore(top, (step) =>
+        probeMatchLength(step.text, review.signature),
       );
-      if (top.length > 1) {
-        top = narrowByBestScore(
-          top,
-          (step) => contextClueScore(step.text, review.contextClues),
-          false,
-        );
-      }
-      top = narrowByOutcome(top, review.outcome);
+    }
+    if (top.length > 1) {
+      top = narrowByBestScore(top, (step) =>
+        contextClueScore(step.text, review.contextClues),
+      );
     }
 
     if (top.length === 1) attach(top[0].id, review);
