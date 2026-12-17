@@ -102,6 +102,89 @@ const question = (turnId: string): SessionMessage => ({
 });
 
 describe("parseGuardianReviews", () => {
+  it("keeps literal request markers in a command after an interrupted review", () => {
+    const command = "git grep -F 'Planned action JSON:'";
+    const reviews = parseGuardianReviews(reviewSession("guardian"), [
+      { ...actionRequest({ call_id: "first" }, "one"), turnId: "g-old" },
+      {
+        ...actionRequest({ call_id: "second", command }, "two"),
+        turnId: "g-new",
+      },
+      { ...verdict({ outcome: "deny" }), turnId: "g-new", parentTurnId: "two" },
+    ]);
+    expect(reviews).toMatchObject([
+      {
+        callId: "second",
+        parentTurnId: "two",
+        signature: command,
+        outcome: "deny",
+      },
+    ]);
+  });
+
+  it("stops at the request footer before a JSON response example", () => {
+    const command = "git grep -F '>>> APPROVAL REQUEST END'";
+    const request = actionRequest({ call_id: "second", command }, "two");
+    const reviews = parseGuardianReviews(reviewSession("guardian"), [
+      {
+        ...request,
+        blocks: [
+          ...(request.blocks ?? []),
+          { type: "text", text: 'Return JSON like {"outcome":"allow"}' },
+        ],
+      },
+      verdict({ outcome: "deny" }),
+    ]);
+    expect(reviews).toMatchObject([
+      { callId: "second", signature: command, outcome: "deny" },
+    ]);
+  });
+
+  it("preserves literal markers in an inline request without a footer", () => {
+    const command = "echo 'Planned action JSON: >>> APPROVAL REQUEST END'";
+    const reviews = parseGuardianReviews(reviewSession("guardian"), [
+      textMessage("user", "Planned action JSON: " + JSON.stringify({ command })),
+      verdict({ outcome: "allow" }),
+    ]);
+    expect(reviews).toMatchObject([{ signature: command, outcome: "allow" }]);
+  });
+
+  it("keeps an unreadable replacement request unmatched even in a unique tool window", () => {
+    const reviews = parseGuardianReviews(reviewSession("guardian"), [
+      actionRequest({ call_id: "first" }, "one"),
+      textMessage("user", "Planned action JSON: [redacted]", "two", 300),
+      verdict({ outcome: "deny" }),
+    ]);
+    const messages = [
+      question("one"),
+      ...callMessage("first", "one", "git status"),
+      question("two"),
+      ...callMessage("second", "two", "git diff", undefined, {
+        callTs: 100,
+        resultTs: 500,
+      }),
+    ];
+    const result = assignReviews(buildTurns(messages), messages, reviews);
+    expect(result.byStep.size).toBe(0);
+    expect(result.unmatched).toMatchObject([
+      { parentTurnId: "two", requestedAt: 300, outcome: "deny" },
+    ]);
+  });
+
+  it.each([
+    ["g-new", "one"],
+    ["g-old", "two"],
+  ])(
+    "rejects a verdict from a conflicting turn (%s, %s)",
+    (turnId, parentTurnId) => {
+      const reviews = parseGuardianReviews(reviewSession("guardian"), [
+        { ...actionRequest({ call_id: "first" }, "one"), turnId: "g-old" },
+        { ...verdict({ outcome: "deny" }), turnId, parentTurnId },
+      ]);
+      expect(reviews).toHaveLength(0);
+    },
+  );
+
   it("extracts allow/deny verdicts with parent turns, call IDs, timestamps, and action signatures", () => {
     const reviews = parseGuardianReviews(reviewSession("guardian"), [
       actionRequest(

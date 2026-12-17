@@ -31,6 +31,8 @@ export interface SecurityReview {
   parentTurnId?: string;
   /** 动作对象自带的工具调用 ID（若有）。 */
   callId?: string;
+  /** 动作正文不可解析时保留结论，但不靠时间猜测工具。 */
+  actionUnavailable?: boolean;
   /** guardian 收到审核请求的时间戳（毫秒），用于和工具执行窗口 `[callTs, resultTs]` 配对。 */
   requestedAt?: number;
   /** 被审核动作的命令/补丁等文本，用于和父会话工具步骤配对。 */
@@ -61,19 +63,28 @@ const messageText = (message: SessionMessage) => {
   return parts.length > 0 ? parts.join("\n") : (message.content ?? "");
 };
 
-/** 取出 guardian 用户消息里 `Planned action JSON:` 后面的动作对象。 */
-const parseAction = (text: string): unknown => {
-  const start = text.lastIndexOf(ACTION_MARKER);
-  if (start < 0) return undefined;
-  const end = text.indexOf(ACTION_END, start);
-  const body = text
-    .slice(start + ACTION_MARKER.length, end < 0 ? undefined : end)
-    .trim();
+const parseActionObject = (json: string): object | undefined => {
   try {
-    return JSON.parse(body) as unknown;
+    const action: unknown = JSON.parse(json);
+    return action && typeof action === "object" && !Array.isArray(action)
+      ? action
+      : undefined;
   } catch {
     return undefined;
   }
+};
+
+/** 取出 guardian 用户消息里 `Planned action JSON:` 后面的动作对象。 */
+const parseAction = (text: string): object | undefined => {
+  // 命令文本里也可能出现标签。优先找行首的标题，兼容内联请求。
+  const line = text.lastIndexOf("\n" + ACTION_MARKER);
+  const start = line >= 0 ? line + 1 : text.indexOf(ACTION_MARKER);
+  if (start < 0) return undefined;
+  const body = text.slice(start + ACTION_MARKER.length);
+  const end = body.lastIndexOf(ACTION_END);
+  // 结束标记后的说明可能含 JSON。无外层标记时，命令也可能包含标记本身。
+  if (end < 0) return parseActionObject(body);
+  return parseActionObject(body.slice(0, end)) ?? parseActionObject(body);
 };
 
 type ActionShape = {
@@ -179,7 +190,8 @@ export function parseGuardianReviews(
   const reviews: SecurityReview[] = [];
   let pending:
     | {
-        action: unknown;
+        action: object | undefined;
+        turnId?: string;
         parentTurnId?: string;
         requestedAt?: number;
         seq: number;
@@ -187,12 +199,22 @@ export function parseGuardianReviews(
     | undefined;
   let seq = 0;
   for (const message of messages) {
+    if (
+      pending &&
+      ((pending.turnId && message.turnId && pending.turnId !== message.turnId) ||
+        (pending.parentTurnId &&
+          message.parentTurnId &&
+          pending.parentTurnId !== message.parentTurnId))
+    ) {
+      pending = undefined;
+    }
     const text = messageText(message);
     if (message.role === "user") {
-      const action = parseAction(text);
-      if (action !== undefined) {
+      if (text.includes(ACTION_MARKER)) {
+        // 上一轮可能已中断。新请求即使解析失败也必须替换旧请求。
         pending = {
-          action,
+          action: parseAction(text),
+          turnId: message.turnId,
           parentTurnId: message.parentTurnId,
           requestedAt: message.ts,
           seq: seq++,
@@ -200,7 +222,7 @@ export function parseGuardianReviews(
       }
       continue;
     }
-    if (!pending) continue;
+    if (!pending || message.role !== "assistant") continue;
     const verdict = parseVerdict(text);
     if (!verdict) continue;
     const outcome =
@@ -214,6 +236,7 @@ export function parseGuardianReviews(
       sessionId: session.sessionId,
       parentTurnId: pending.parentTurnId ?? message.parentTurnId,
       callId: reviewCallId(pending.action),
+      ...(pending.action === undefined ? { actionUnavailable: true } : {}),
       requestedAt: pending.requestedAt,
       signature: reviewSignature(pending.action),
       contextClues: reviewContextClues(pending.action),
@@ -416,6 +439,10 @@ export function assignReviews(
   for (const review of reviews) {
     // 先判断分段再查 callId，避免其他分段的同名调用覆盖本段的结论。
     if (belongsToOtherSegment(review)) continue;
+    if (review.actionUnavailable) {
+      unmatched.push(review);
+      continue;
+    }
     const scoped = review.parentTurnId
       ? steps.filter((step) => step.turnId === review.parentTurnId)
       : steps;
