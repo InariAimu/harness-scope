@@ -1,11 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { command } from "@/lib/client";
+import { command, getScope } from "@/lib/client";
 import { collectSessionUsageIds, usageApi } from "./usage";
 
 vi.mock("@/lib/client", () => ({
   command: vi.fn(),
   getScope: vi.fn(() => "local"),
 }));
+
+describe("sidebar today summary", () => {
+  it.each(["local", "remote-device"])(
+    "queries all devices when the dashboard is scoped to %s",
+    async (scope) => {
+      vi.mocked(getScope).mockReturnValueOnce(scope);
+      await usageApi.getSidebarTodaySummary();
+      expect(command).toHaveBeenLastCalledWith("usage_query", {
+        kind: "todaySummary",
+        scope: "all",
+      });
+    },
+  );
+});
 
 describe("session usage summary query", () => {
   beforeEach(() => {

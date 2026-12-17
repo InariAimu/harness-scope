@@ -39,6 +39,7 @@ export function collectSessionUsageIds(
 }
 export const usageApi = {
   hasUsage: () => query<boolean>("hasUsage"),
+  getSidebarTodaySummary: () => query<UsageSummary>("todaySummary", { scope: "all" }),
   getUsageSummary: (...args: Parameters<typeof filters>) =>
     query<UsageSummary>("summary", filters(...args)),
   getUsageSummaryByApp: (

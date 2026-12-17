@@ -1,10 +1,9 @@
 import { useUsageNumberFormat } from "@/hooks/useUsageNumberFormat";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { command } from "@/lib/client";
+import { usageApi } from "@/lib/api/usage";
 import { useUsageDisplay } from "@/lib/query/usageDisplay";
 import { useMoneyFormat } from "@/hooks/useMoneyFormat";
-import type { UsageSummary } from "@/types/usage";
 import {
   fmtInt,
   formatHitRatePercent,
@@ -14,19 +13,15 @@ import {
   resolveSidebarToday,
 } from "@/components/usage/format";
 
-/** Local device totals, independent of the usage page's active filters. */
+/** All-device totals, independent of the usage page's active filters. */
 export function SidebarToday() {
   const { t, i18n } = useTranslation();
   const formatQuantity = useUsageNumberFormat();
   const { data: display } = useUsageDisplay();
   const { moneyShort } = useMoneyFormat();
   const { data } = useQuery({
-    queryKey: ["usage", "sidebar-today-local"],
-    queryFn: () =>
-      command<UsageSummary>("usage_query", {
-        kind: "todaySummary",
-        scope: "local",
-      }),
+    queryKey: ["usage", "sidebar-today", "all"],
+    queryFn: usageApi.getSidebarTodaySummary,
     refetchInterval: 60000,
   });
   if (!data) return null;
@@ -58,15 +53,15 @@ export function SidebarToday() {
     .filter((value): value is string => value != null);
   const values = valuesFor(false);
   if (!values.length) return null;
-  const label = t("nav.today", { value: values.join(" · ") });
+  const detail = t("nav.todayAllDevices", { value: valuesFor(true).join(" · ") });
   return (
     <span
       className="ms-auto flex min-w-0 flex-1 flex-col items-end text-badge font-normal tabular-nums text-fg-2"
-      title={t("nav.today", { value: valuesFor(true).join(" · ") })}
-      aria-label={label}
+      title={detail}
+      aria-label={detail}
     >
       {values.length === 1
-        ? <span className="max-w-full truncate">{label}</span>
+        ? <span className="max-w-full truncate">{t("nav.today", { value: values[0] })}</span>
         : values.map((value, index) => <span className="max-w-full truncate" key={index}>{value}</span>)}
     </span>
   );

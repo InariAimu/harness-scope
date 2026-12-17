@@ -4235,6 +4235,7 @@
     "todayHitRate": "Hit {{value}}",
     "todayRequests": "{{value}} req",
     "today": "Today {{value}}",
+    "todayAllDevices": "Today (all devices) {{value}}",
     "mainLabel": "Main navigation",
     "skipToContent": "Skip to main content",
     "expandSidebar": "Expand sidebar",

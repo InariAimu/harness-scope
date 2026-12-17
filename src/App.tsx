@@ -193,10 +193,7 @@ export default function App() {
             </button>
           </div>
           <div className="scope-sidebar-scroll">
-            <div className="px-3 py-5 text-caption text-fg-3">
-              {collapsed ? "HS" : label("本机工具", "LOCAL TOOLS")}
-            </div>
-            <nav className="px-2 space-y-1">
+            <nav className="space-y-1 p-2">
               {[
                 {
                   id: "applications",

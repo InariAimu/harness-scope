@@ -4234,6 +4234,7 @@
     "todayHitRate": "命中 {{value}}",
     "todayRequests": "{{value}} 次",
     "today": "今日 {{value}}",
+    "todayAllDevices": "今日（全部设备）{{value}}",
     "mainLabel": "主导航",
     "skipToContent": "跳到主要内容",
     "expandSidebar": "展开侧栏",
