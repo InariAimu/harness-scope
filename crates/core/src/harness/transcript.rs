@@ -30,7 +30,14 @@ pub fn session(harness: &str, path: &Path, lines: &[Value]) -> Option<Session> {
     let summary: String = first.chars().take(160).collect();
     let times: Vec<i64> = lines
         .iter()
-        .filter_map(|v| files::timestamp(&v["timestamp"]))
+        .filter_map(|v| {
+            // Codex uses these bounds to assign child files to rollout segments.
+            if harness == "codex" {
+                files::timestamp_millis(&v["timestamp"])
+            } else {
+                files::timestamp(&v["timestamp"]).map(|t| t * 1000)
+            }
+        })
         .collect();
     let project = meta
         .and_then(|m| m.pointer("/payload/cwd"))
@@ -68,8 +75,8 @@ pub fn session(harness: &str, path: &Path, lines: &[Value]) -> Option<Session> {
         }),
         summary: Some(summary),
         project_dir: project.map(str::to_owned),
-        created_at: times.iter().min().map(|t| t * 1000),
-        last_active_at: times.iter().max().map(|t| t * 1000),
+        created_at: times.iter().min().copied(),
+        last_active_at: times.iter().max().copied(),
         source_path: Some(path.to_string_lossy().into()),
         resume_command: resume,
         can_delete: true,

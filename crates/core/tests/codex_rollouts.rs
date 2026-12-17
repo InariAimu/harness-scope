@@ -125,6 +125,31 @@ fn separate_rollouts_union_and_compressed_moves_survive_restart_and_truncation()
     assert_eq!(e.lock().unwrap().pending_count().unwrap(), 0);
 }
 #[test]
+fn metadata_keeps_millisecond_bounds_across_paginated_rollouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("child.jsonl");
+    let next = dir.path().join(next_name());
+    let mut spawn = meta(CHILD);
+    spawn["timestamp"] = json!("2026-12-10T01:00:50.100Z");
+    spawn["payload"]["parent_thread_id"] = json!(THREAD);
+    let done = json!({
+        "type": "event_msg",
+        "timestamp": "2026-12-10T01:00:50.600Z",
+        "payload": {"type": "task_complete"}
+    });
+    write(&child, &[spawn, done]);
+    let mut page = continuation();
+    page["timestamp"] = json!("2026-12-10T01:00:50.900Z");
+    write(&next, &[page]);
+
+    let worker = Codex.read_metadata(&child).unwrap().remove(0);
+    let segment = Codex.read_metadata(&next).unwrap().remove(0);
+    assert_eq!(worker.created_at, Some(1_796_864_450_100));
+    assert_eq!(worker.last_active_at, Some(1_796_864_450_600));
+    assert_eq!(segment.created_at, Some(1_796_864_450_900));
+}
+
+#[test]
 fn metadata_links_subagent_rollouts_to_their_parent_thread() {
     let dir = tempfile::tempdir().unwrap();
 

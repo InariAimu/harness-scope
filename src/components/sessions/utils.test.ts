@@ -143,11 +143,44 @@ describe("session lineage", () => {
     ).toEqual(["g2"]);
   });
 
+  it("keeps a child that finished earlier in the same second on the previous page", async () => {
+    const t = Date.parse("2026-12-10T01:00:50Z");
+    const a = { ...root, sourcePath: "/a", createdAt: t - 5000, lastActiveAt: t + 750, canDelete: true };
+    const b = { ...root, sourcePath: "/b", createdAt: t + 900, canDelete: true };
+    const worker = { ...child, createdAt: t + 100, lastActiveAt: t + 600, canDelete: true };
+    const all = [b, worker, a];
+    const lineage = buildSessionLineage(all);
+
+    expect(filterChildrenForSegment(a, all, [worker])).toEqual([worker]);
+    expect(filterChildrenForSegment(b, all, [worker])).toEqual([]);
+    expect(getDeletableDescendants(a, all, lineage)).toEqual([worker]);
+    const targets = getDeletableDescendants(b, all, lineage);
+    expect(targets).toEqual([]);
+    const calls: string[] = [];
+    await deleteSessionTargets(planSessionDeletion(b, targets, true), async (args) => {
+      calls.push(args.sourcePath);
+    });
+    expect(calls).toEqual(["/b"]);
+  });
+
+  it("never cascades a child tied with the next page's start, even at millisecond precision", () => {
+    const a = { ...root, sourcePath: "/a", createdAt: 1000 };
+    for (const time of [5000, 5900]) {
+      const b = { ...root, sourcePath: "/b", createdAt: time };
+      const tied = { ...child, createdAt: time, lastActiveAt: time, canDelete: true };
+      const late = { ...grandchild, createdAt: time + 1, canDelete: true };
+      const all = [a, b, tied, late];
+      const lineage = buildSessionLineage(all);
+      expect(getDeletableDescendants(a, all, lineage)).toEqual([]);
+      expect(getDeletableDescendants(b, all, lineage)).toEqual([]);
+    }
+  });
+
   it("only sends deletion requests for the selected segment's own subtree", async () => {
     const a = { ...root, sourcePath: "/a", createdAt: 1000, canDelete: true };
     const b = { ...a, sourcePath: "/b", createdAt: 5000 };
     const aChild = { ...child, sourcePath: "/a-child", createdAt: 2000, canDelete: true };
-    const bChild = { ...aChild, sessionId: "b-child", sourcePath: "/b-child", createdAt: 5000 };
+    const bChild = { ...aChild, sessionId: "b-child", sourcePath: "/b-child", createdAt: 5001 };
     const late = { ...grandchild, createdAt: 6000, canDelete: true };
     const review: SessionMeta = {
       ...aChild, sessionId: "guardian", sessionKind: "review",

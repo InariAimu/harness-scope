@@ -222,6 +222,8 @@ export function getDeletableDescendants(
     if (
       !canDeleteSession(child) || isReviewSession(child) ||
       !Number.isFinite(created) || created < start || created >= end ||
+      // 子会话与续写分段同一时刻（例如整秒日志），不能据此认定归属。
+      (index > 0 && created === start) ||
       !Number.isFinite(last) || last < created || last >= end
     ) {
       excluded.add(getSessionLineageKey(child));
