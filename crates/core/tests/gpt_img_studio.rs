@@ -235,7 +235,7 @@ fn v7_projection_upgrade_preserves_facts_settings_and_outbox() {
     drop(s);
     drop(e);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.schema_version().unwrap(), 10);
+    assert_eq!(s.schema_version().unwrap(), 11);
     assert_eq!(s.local_records().unwrap(), original);
     assert_eq!(s.pending().unwrap(), pending);
     assert_eq!(

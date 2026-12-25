@@ -43,7 +43,7 @@ struct Fact {
 fn facts(store: &Store, account: &Account, start: i64, end: i64) -> Result<Vec<Fact>> {
     let selection = linked_selection(store, account, start, end)?;
     // Decode only the optional 1h-write subset, and only for rows with cache writes.
-    let mut stmt=store.conn.prepare_cached(&format!("SELECT u.model,u.occurred_at,u.request_count,u.grain,u.input_tokens,u.output_tokens,u.cache_read,u.cache_write,u.cache_write_1h FROM usage_index u WHERE {}",selection.sql))?;
+    let mut stmt=store.conn.prepare_cached(&format!("SELECT u.model,u.occurred_at,u.request_count,u.grain,u.input_tokens,u.output_tokens,u.cache_read,u.cache_write,u.cache_write_1h FROM usage_rows u WHERE {}",selection.sql))?;
     let rows = stmt
         .query_map(params_from_iter(selection.params.iter()), |r| {
             Ok(Fact {

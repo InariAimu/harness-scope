@@ -357,7 +357,7 @@ pub(super) fn session_sources(engine: &Engine, args: Value) -> Result<Value> {
     );
     let store = engine.read_lock()?;
     let accounts = load(&store)?;
-    let mut stmt = store.conn.prepare_cached("SELECT provider,model,SUM(request_count) FROM usage_index WHERE origin='local' AND deleted=0 AND harness=?1 AND session_id=?2 GROUP BY provider,model ORDER BY provider,model")?;
+    let mut stmt = store.conn.prepare_cached("SELECT provider,model,SUM(request_count) FROM usage_rows WHERE origin='local' AND deleted=0 AND harness=?1 AND session_key=(SELECT id FROM usage_sessions WHERE value=?2) GROUP BY provider,model ORDER BY provider,model")?;
     let rows = stmt
         .query_map(rusqlite::params![harness, session], |r| {
             Ok((

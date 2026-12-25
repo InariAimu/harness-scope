@@ -382,7 +382,7 @@ fn v5_upgrade_preserves_device_and_existing_history_before_explicit_backfill() {
     }
     drop(e);
     let e = Engine::open(&dir.path().join("scope.db")).unwrap();
-    assert_eq!(e.lock().unwrap().schema_version().unwrap(), 10);
+    assert_eq!(e.lock().unwrap().schema_version().unwrap(), 11);
     assert_eq!(e.lock().unwrap().device_id().unwrap(), device);
     assert_eq!(history_rows(&e, id), before);
     bind(&e, &view, "new");

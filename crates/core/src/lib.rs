@@ -7,6 +7,7 @@ mod cache_payload;
 mod claude_identity;
 mod codex_runtime;
 mod codex_scan;
+mod compaction;
 pub mod engine;
 pub mod harness;
 mod icons;

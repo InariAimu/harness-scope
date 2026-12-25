@@ -157,9 +157,96 @@ fn legacy_change_migration_preserves_cursor_and_reclaims_duplicate_payloads() {
 }
 
 #[test]
+fn server_migrates_cursors_and_rehydrates_cold_revisions_without_losing_siblings(
+) -> anyhow::Result<()> {
+    use harness_scope_core::Engine;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("server.db");
+    let s = Store::open(&path)?;
+    let mut a = record("source", "a");
+    a.occurred_at = 100;
+    let mut b = record("source", "b");
+    b.occurred_at = 101;
+    b.deleted = true;
+    push(&s, vec![a.clone(), b.clone()], 4)?;
+    s.conn
+        .execute_batch("UPDATE sqlite_sequence SET seq=100 WHERE name='server_changes'")?;
+    let original = serde_json::to_value(sync::changes(&s, 0, 500)?)?;
+    drop(s);
+    Engine::compact_database(&path, false)?;
+    let engine = Engine::open_sync_server(&path)?;
+    {
+        let s = engine.lock()?;
+        assert_eq!(s.schema_version()?, 12);
+        assert_eq!(serde_json::to_value(sync::changes(&s, 0, 500)?)?, original);
+        assert_eq!(
+            s.conn.query_row(
+                "SELECT count(*) FROM server_facts WHERE chunk_id IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        s.conn.execute_batch("SAVEPOINT damage; UPDATE archive_chunks SET data=zeroblob(length(data)) WHERE origin='server'")?;
+        assert!(sync::changes(&s, 0, 1).is_err());
+        assert!(push(&s, vec![a.clone()], 4).is_err());
+        s.conn.execute_batch("ROLLBACK TO damage; RELEASE damage")?;
+        push(&s, vec![a.clone()], 4)?;
+        assert!(sync::changes(&s, 2, 1)?.changes.is_empty());
+        let mut conflict = a.clone();
+        conflict.tokens.input += 1;
+        assert!(push(&s, vec![conflict], 4).is_err());
+        let stale = a.clone();
+        a.revision += 1;
+        a.deleted = true;
+        push(&s, vec![a.clone()], 4)?;
+        push(&s, vec![stale], 4)?;
+        assert_eq!(sync::changes(&s, 100, 1)?.changes[0].record, a);
+        assert_eq!(sync::changes(&s, 0, 1)?.changes[0].record, b);
+    }
+    assert!(engine.archive_server_batch()?);
+    assert!(!engine.archive_server_batch()?);
+    let s = engine.lock()?;
+    let next = sync::changes(&s, 100, 1)?;
+    assert_eq!(next.next_cursor, 101);
+    assert_eq!(next.changes[0].record, a);
+    assert_eq!(sync::changes(&s, 0, 1)?.changes[0].record, b);
+    Ok(())
+}
+
+#[test]
+fn server_upgrade_rolls_back_orphaned_changes_and_retains_empty_high_water_mark(
+) -> anyhow::Result<()> {
+    use harness_scope_core::Engine;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bad.db");
+    let s = Store::open(&path)?;
+    s.conn
+        .execute_batch("INSERT INTO server_changes VALUES(84,'lost','fact')")?;
+    drop(s);
+    assert!(Engine::open_sync_server(&path).is_err());
+    let s = Store::open(&path)?;
+    assert_eq!(s.schema_version()?, 11);
+    assert_eq!(
+        s.conn
+            .query_row("SELECT seq FROM server_changes", [], |r| r.get::<_, i64>(0))?,
+        84
+    );
+    s.conn.execute_batch("DELETE FROM server_changes")?;
+    drop(s);
+    let e = Engine::open_sync_server(&path)?;
+    let s = e.lock()?;
+    push(&s, vec![record("device", "new")], 4)?;
+    assert_eq!(sync::changes(&s, 84, 1)?.next_cursor, 85);
+    Ok(())
+}
+
+#[test]
 fn coalescing_preserves_paginated_offline_and_new_device_convergence() {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(&dir.path().join("server.db")).unwrap();
+    let server =
+        harness_scope_core::Engine::open_sync_server(&dir.path().join("server.db")).unwrap();
+    let s = server.lock().unwrap();
     let mut a = record("source", "a");
     let mut b = record("source", "b");
     push(&s, vec![a.clone(), b.clone()], 4).unwrap();

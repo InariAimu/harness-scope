@@ -19,60 +19,136 @@ pub(crate) fn install(conn: &Connection, old_version: i64) -> Result<()> {
             conn.execute_batch("ALTER TABLE usage_index ADD COLUMN model_usage TEXT;")?;
         }
     }
-    install_projections(conn, old_version, false)
+    install_projections(conn, Some(old_version))
 }
-pub(crate) fn install_v10(conn: &Connection) -> Result<()> {
-    install_projections(conn, 9, true)
+
+pub(crate) fn install_v11(conn: &Connection, backfill_prices: bool) -> Result<()> {
+    conn.execute_batch(include_str!("schema_v11.sql"))?;
+    // Check both missing keys and NULL-safe equality before dropping the old
+    // projection. The enclosing schema transaction rolls back on any error.
+    // Keep the v10 read contract for offline tools. Avoid ALTER TABLE RENAME:
+    // it reparses unrelated indexes, including optional collations.
+    let logical =
+        "SELECT origin,device_id,id,harness,provider,model,occurred_at,grain,request_count,
+       input_tokens,output_tokens,cache_read,cache_write,amount_usd,status_code,record_source,
+       legacy_date,legacy_timezone,cost_converted,billing_basis,
+       (SELECT value FROM usage_sessions WHERE id=u.session_key) AS session_id,cost_method,deleted,
+       (SELECT value FROM usage_metadata WHERE id=u.metadata_key) AS request_metadata,model_usage,
+       cache_write_1h,list_price,reasoning
+FROM usage_rows u";
+    let fields = format!("{COLUMNS},cache_write_1h,list_price,reasoning");
+    let tuple = |alias: &str| {
+        fields
+            .split(',')
+            .map(|f| format!("{alias}.{f}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let matches: bool = conn.query_row(
+        &format!(
+            "SELECT (SELECT count(*) FROM usage_index)=(SELECT count(*) FROM usage_rows)
+         AND NOT EXISTS(SELECT 1 FROM usage_index a LEFT JOIN ({logical}) b
+         USING(origin,device_id,id) WHERE ({}) IS NOT ({}))",
+            tuple("a"),
+            tuple("b")
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(
+        matches,
+        "Usage projection changed during dictionary migration"
+    );
+    conn.execute_batch(&format!(
+        "DROP TABLE usage_index; CREATE VIEW usage_index AS {logical};"
+    ))?;
+    conn.execute_batch("
+        CREATE INDEX usage_time ON usage_rows(occurred_at DESC) WHERE deleted=0;
+        CREATE INDEX usage_local_time ON usage_rows(origin,occurred_at DESC,grain) WHERE deleted=0;
+        CREATE INDEX usage_app_time ON usage_rows(harness,occurred_at DESC) WHERE deleted=0;
+        CREATE INDEX usage_model_time ON usage_rows(model,occurred_at DESC) WHERE deleted=0;
+        CREATE INDEX usage_session ON usage_rows(session_key,harness,occurred_at) WHERE deleted=0;
+        CREATE INDEX usage_request_suffix ON usage_rows(substr(device_id||'|'||id,-16)) WHERE deleted=0;
+        CREATE INDEX usage_price_candidates ON usage_rows(model,provider,amount_usd)
+          WHERE origin='local' AND deleted=0 AND record_source='session' AND cost_method<>'reported';")?;
+    if backfill_prices {
+        // Only pre-v10 databases have all facts inline.
+        for (table, origin) in [("local_facts", "local"), ("mirror_facts", "remote")] {
+            conn.execute_batch(&format!("INSERT OR IGNORE INTO list_prices(payload) SELECT DISTINCT {} FROM {table};
+                UPDATE usage_rows AS u SET (cache_write_1h,reasoning,list_price)=(SELECT {} FROM {table} f WHERE f.device_id=u.device_id AND f.id=u.id) WHERE origin='{origin}';",price("payload"),extras("f.payload")))?;
+        }
+    }
+    install_projections(conn, None)
 }
-fn install_projections(conn: &Connection, old_version: i64, archived: bool) -> Result<()> {
+
+fn price(p: &str) -> String {
+    format!("json_remove(json_extract({p},'$.cost'),'$.amountUsd','$.pricedAt')")
+}
+
+fn extras(p: &str) -> String {
+    format!("coalesce(json_extract({p},'$.tokens.cacheWrite1h'),0),coalesce(json_extract({p},'$.tokens.reasoning'),0),(SELECT id FROM list_prices WHERE payload={})",price(p))
+}
+
+fn install_projections(conn: &Connection, legacy_version: Option<i64>) -> Result<()> {
+    let archived = legacy_version.is_none();
+    let rebuild = legacy_version.is_some_and(|v| v < 8);
+    let target = if archived {
+        "usage_rows"
+    } else {
+        "usage_index"
+    };
     for (logical, origin, facts) in [
         ("records", "local", "local_facts"),
         ("remote_records", "remote", "mirror_facts"),
     ] {
         let table = if archived { facts } else { logical };
         let values = |p: &str, device: &str, id: &str| {
-            format!("'{origin}',{device},{id},json_extract({p},'$.harness'),json_extract({p},'$.provider'),json_extract({p},'$.model'),json_extract({p},'$.occurredAt'),json_extract({p},'$.grain'),json_extract({p},'$.count'),json_extract({p},'$.tokens.input'),json_extract({p},'$.tokens.output'),json_extract({p},'$.tokens.cacheRead'),json_extract({p},'$.tokens.cacheWrite'),json_extract({p},'$.cost.amountUsd'),json_extract({p},'$.statusCode'),json_extract({p},'$.recordSource'),json_extract({p},'$.legacyDate'),json_extract({p},'$.legacyTimezone'),json_extract({p},'$.cost.conversion.unitsPerUsd') IS NOT NULL,json_extract({p},'$.cost.billingBasis'),json_extract({p},'$.sessionId'),json_extract({p},'$.cost.method'),json_extract({p},'$.deleted')")
-        };
-        let values = |p: &str, device: &str, id: &str| {
-            format!(
-                "{},json_extract({p},'$.requestMetadata'),json_extract({p},'$.modelUsage')",
-                values(p, device, id)
-            )
-        };
-        // Lists expose frozen component charges. Intern the shared price attributes.
-        let price =
-            |p: &str| format!("json_remove(json_extract({p},'$.cost'),'$.amountUsd','$.pricedAt')");
-        let extras = |p: &str| {
-            format!(",coalesce(json_extract({p},'$.tokens.cacheWrite1h'),0),coalesce(json_extract({p},'$.tokens.reasoning'),0),(SELECT id FROM list_prices WHERE payload={})",price(p))
+            let field = |key: &str, dictionary: &str| {
+                let raw = format!("json_extract({p},'$.{key}')");
+                if archived {
+                    format!("(SELECT id FROM {dictionary} WHERE value={raw})")
+                } else {
+                    raw
+                }
+            };
+            let session = field("sessionId", "usage_sessions");
+            let metadata = field("requestMetadata", "usage_metadata");
+            format!("'{origin}',{device},{id},json_extract({p},'$.harness'),json_extract({p},'$.provider'),json_extract({p},'$.model'),json_extract({p},'$.occurredAt'),json_extract({p},'$.grain'),json_extract({p},'$.count'),json_extract({p},'$.tokens.input'),json_extract({p},'$.tokens.output'),json_extract({p},'$.tokens.cacheRead'),json_extract({p},'$.tokens.cacheWrite'),json_extract({p},'$.cost.amountUsd'),json_extract({p},'$.statusCode'),json_extract({p},'$.recordSource'),json_extract({p},'$.legacyDate'),json_extract({p},'$.legacyTimezone'),json_extract({p},'$.cost.conversion.unitsPerUsd') IS NOT NULL,json_extract({p},'$.cost.billingBasis'),{session},json_extract({p},'$.cost.method'),json_extract({p},'$.deleted'),{metadata},json_extract({p},'$.modelUsage')")
         };
         let mut columns = COLUMNS.to_owned();
         let mut new = values("NEW.payload", "NEW.device_id", "NEW.id");
         let mut prep = String::new();
         let mut guard = "";
         if archived {
+            columns = columns
+                .replace("session_id", "session_key")
+                .replace("request_metadata", "metadata_key");
             columns.push_str(",cache_write_1h,reasoning,list_price");
+            new.push(',');
             new.push_str(&extras("NEW.payload"));
             prep = format!(
-                "INSERT INTO list_prices(payload) VALUES({}) ON CONFLICT(payload) DO NOTHING;",
+                "INSERT INTO list_prices(payload) VALUES({}) ON CONFLICT(payload) DO NOTHING;
+                 INSERT INTO usage_sessions(value) SELECT json_extract(NEW.payload,'$.sessionId')
+                   WHERE json_extract(NEW.payload,'$.sessionId') IS NOT NULL ON CONFLICT(value) DO NOTHING;
+                 INSERT INTO usage_metadata(value) SELECT json_extract(NEW.payload,'$.requestMetadata')
+                   WHERE json_extract(NEW.payload,'$.requestMetadata') IS NOT NULL ON CONFLICT(value) DO NOTHING;",
                 price("NEW.payload")
             );
             guard = "WHEN NEW.payload IS NOT NULL";
-            conn.execute_batch(&format!("INSERT OR IGNORE INTO list_prices(payload) SELECT DISTINCT {} FROM {table};
-                UPDATE usage_index AS u SET (cache_write_1h,reasoning,list_price)=(SELECT {} FROM {table} f WHERE f.device_id=u.device_id AND f.id=u.id) WHERE origin='{origin}';",price("payload"),&extras("f.payload")[1..]))?;
         }
-        for (operation, remove) in [("INSERT", "".to_owned()), ("UPDATE", format!("DELETE FROM usage_index WHERE origin='{origin}' AND device_id=OLD.device_id AND id=OLD.id;"))] {
-            if old_version < 8 { conn.execute_batch(&format!("DROP TRIGGER IF EXISTS usage_index_{table}_{operation};"))?; }
-            conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_index_{table}_{operation} AFTER {operation} ON {table} {guard} BEGIN {remove} {prep} INSERT OR REPLACE INTO usage_index({columns}) SELECT {new}; UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
+        for (operation, remove) in [("INSERT", "".to_owned()), ("UPDATE", format!("DELETE FROM {target} WHERE origin='{origin}' AND device_id=OLD.device_id AND id=OLD.id;"))] {
+            if rebuild { conn.execute_batch(&format!("DROP TRIGGER IF EXISTS usage_index_{table}_{operation};"))?; }
+            conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_index_{table}_{operation} AFTER {operation} ON {table} {guard} BEGIN {remove} {prep} INSERT OR REPLACE INTO {target}({columns}) SELECT {new}; UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
         }
-        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_index_{table}_DELETE AFTER DELETE ON {table} BEGIN DELETE FROM usage_index WHERE origin='{origin}' AND device_id=OLD.device_id AND id=OLD.id; UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
-        if old_version < 8 {
+        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS usage_index_{table}_DELETE AFTER DELETE ON {table} BEGIN DELETE FROM {target} WHERE origin='{origin}' AND device_id=OLD.device_id AND id=OLD.id; UPDATE usage_state SET version=version+1 WHERE id=1; END;"))?;
+        if rebuild {
             conn.execute_batch(&format!(
                 "INSERT OR REPLACE INTO usage_index({COLUMNS}) SELECT {} FROM {table};",
                 values("payload", "device_id", "id")
             ))?;
         }
     }
-    if old_version < 8 {
+    if rebuild {
         conn.execute_batch("UPDATE usage_state SET version=version+1 WHERE id=1;")?;
     }
     let timing_table = if archived {
@@ -183,12 +259,17 @@ impl Selection {
             }
         }
         if let Some(session) = args["sessionId"].as_str() {
-            selection.equal("u.session_id", session);
+            selection
+                .sql
+                .push_str(" AND u.session_key=(SELECT id FROM usage_sessions WHERE value=?)");
+            selection.params.push(session.to_owned().into());
         }
         if let Some(ids) = filter["sessionIds"].as_array() {
             let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
             if !ids.is_empty() {
-                selection.sql.push_str(" AND u.session_id IN (");
+                selection.sql.push_str(
+                    " AND u.session_key IN (SELECT id FROM usage_sessions WHERE value IN (",
+                );
                 for (index, id) in ids.iter().enumerate() {
                     if index > 0 {
                         selection.sql.push(',');
@@ -196,7 +277,7 @@ impl Selection {
                     selection.sql.push('?');
                     selection.params.push((*id).to_owned().into());
                 }
-                selection.sql.push(')');
+                selection.sql.push_str("))");
             }
         }
         Ok(selection)
@@ -238,11 +319,11 @@ impl Selection {
         };
         let timing = if with_timing { "t.payload" } else { "NULL" };
         let metadata = if with_metadata {
-            "u.request_metadata"
+            "(SELECT value FROM usage_metadata WHERE id=u.metadata_key)"
         } else {
             "NULL"
         };
-        let mut stmt = store.conn.prepare_cached(&format!("SELECT u.harness,u.provider,u.model,u.occurred_at,u.grain,u.request_count,u.input_tokens,u.output_tokens,u.cache_read,u.cache_write,u.amount_usd,u.status_code,u.record_source,u.legacy_date,u.legacy_timezone,u.cost_converted,u.billing_basis,{timing},{metadata},u.model_usage FROM usage_index u {join} WHERE {}", self.sql))?;
+        let mut stmt = store.conn.prepare_cached(&format!("SELECT u.harness,u.provider,u.model,u.occurred_at,u.grain,u.request_count,u.input_tokens,u.output_tokens,u.cache_read,u.cache_write,u.amount_usd,u.status_code,u.record_source,u.legacy_date,u.legacy_timezone,u.cost_converted,u.billing_basis,{timing},{metadata},u.model_usage FROM usage_rows u {join} WHERE {}", self.sql))?;
         let rows = stmt.query_map(params_from_iter(self.params.iter()), |r| {
             Ok(Row {
                 model_usage: None,

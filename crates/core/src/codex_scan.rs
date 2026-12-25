@@ -454,7 +454,7 @@ fn apply(engine: &Engine, session: &str, work: &[Work]) -> Result<(u64, u64, u64
         .filter_map(|m| m["cutoff"].as_i64())
         .max()
         .unwrap_or(0);
-    let rows=s.conn.prepare("SELECT r.payload,r.source_path FROM records r JOIN usage_index u ON u.origin='local' AND u.device_id=r.device_id AND u.id=r.id WHERE u.harness='codex' AND u.session_id=?1 AND u.record_source='session'")?
+    let rows=s.conn.prepare("SELECT r.payload,r.source_path FROM records r JOIN usage_rows u ON u.origin='local' AND u.device_id=r.device_id AND u.id=r.id WHERE u.harness='codex' AND u.session_key=(SELECT id FROM usage_sessions WHERE value=?1) AND u.record_source='session'")?
         .query_map([session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
     let old: Vec<(UsageRecord, String)> = rows
         .into_iter()

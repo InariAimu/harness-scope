@@ -8,10 +8,14 @@ use std::path::Path;
 
 // Derived indexes for the display reader. Only installed on an opted-in sync server.
 pub fn install(conn: &Connection) -> Result<()> {
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS display_sub_latest
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS display_sub_latest
         ON server_subscription_observations(CAST(json_extract(payload,'$.subscriptionId') AS TEXT),
-        json_extract(payload,'$.observedAtMs') DESC,seq DESC);
-        CREATE INDEX IF NOT EXISTS display_usage_time ON server_records(json_extract(payload,'$.occurredAt'));")?;
+        json_extract(payload,'$.observedAtMs') DESC,seq DESC);",
+    )?;
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? < 12 {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS display_usage_time ON server_records(json_extract(payload,'$.occurredAt'));")?;
+    }
     Ok(())
 }
 
@@ -45,8 +49,13 @@ fn today(conn: &Connection, now: DateTime<Utc>, device: Option<&str>) -> Result<
     let start = now.timestamp() - i64::from(local.num_seconds_from_midnight());
     let mut hours: [SummaryAccumulator; 24] = std::array::from_fn(|_| Default::default());
     let mut latest = None;
-    let mut stmt = conn.prepare("SELECT payload FROM server_records WHERE json_extract(payload,'$.occurredAt')
-        BETWEEN ?1 AND ?2 AND (?3 IS NULL OR device_id=?3) AND coalesce(json_extract(payload,'$.deleted'),0)=0")?;
+    let time = if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? >= 12 {
+        "occurred_at"
+    } else {
+        "json_extract(payload,'$.occurredAt')"
+    };
+    let mut stmt = conn.prepare(&format!("SELECT payload FROM server_records WHERE {time}
+        BETWEEN ?1 AND ?2 AND (?3 IS NULL OR device_id=?3) AND coalesce(json_extract(payload,'$.deleted'),0)=0"))?;
     let mut rows = stmt.query(params![start, now.timestamp(), device])?;
     while let Some(row) = rows.next()? {
         let r: UsageRecord = serde_json::from_slice(row.get_ref(0)?.as_bytes()?)?;
@@ -88,6 +97,7 @@ pub fn snapshot(
     now: DateTime<Utc>,
 ) -> Result<Value> {
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::archive::register(&conn)?;
     conn.busy_timeout(std::time::Duration::from_secs(3))?;
     let tx = conn.transaction()?;
     let mut out = json!({"version":1,"subscriptions":subscriptions(&tx)?,"asOf":now.timestamp()});

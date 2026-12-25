@@ -221,7 +221,7 @@ pub(super) fn trends(
     if start == 0 {
         let first: Option<i64> = store.conn.query_row(
             &format!(
-                "SELECT MIN(u.occurred_at) FROM usage_index u WHERE {}",
+                "SELECT MIN(u.occurred_at) FROM usage_rows u WHERE {}",
                 selection.sql
             ),
             rusqlite::params_from_iter(selection.params.iter()),

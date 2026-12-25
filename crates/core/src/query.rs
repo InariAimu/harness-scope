@@ -488,7 +488,7 @@ pub fn query(store: &Store, kind: &str, args: &Value) -> Result<Value> {
     let mut selection = Selection::new(store, args, start, end)?;
     if kind == "hasUsage" {
         let mut stmt = store.conn.prepare_cached(&format!(
-            "SELECT u.grain,u.legacy_date,u.legacy_timezone FROM usage_index u WHERE {}",
+            "SELECT u.grain,u.legacy_date,u.legacy_timezone FROM usage_rows u WHERE {}",
             selection.sql
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(selection.params.iter()))?;
@@ -775,7 +775,7 @@ fn logs(
     let total: u64 = store
         .conn
         .prepare_cached(&format!(
-            "SELECT COUNT(*) FROM usage_index u WHERE {} AND u.grain='event'",
+            "SELECT COUNT(*) FROM usage_rows u WHERE {} AND u.grain='event'",
             count_filter.sql
         ))?
         .query_row(params_from_iter(count_filter.params.iter()), |r| r.get(0))?;
@@ -788,7 +788,7 @@ fn logs(
     ]);
     // Assemble only fields consumed by log(), using the same renderer as full detail.
     let mut stmt=store.conn.prepare_cached(&format!("WITH page AS MATERIALIZED (
-      SELECT u.* FROM usage_index u WHERE {condition} ORDER BY u.occurred_at DESC,u.id LIMIT ? OFFSET ?
+      SELECT u.* FROM usage_rows u WHERE {condition} ORDER BY u.occurred_at DESC,u.id LIMIT ? OFFSET ?
       ) SELECT json_object(
       'deviceId',u.device_id,'id',u.id,'harness',u.harness,'provider',u.provider,
       'parserVersion','','occurredAt',u.occurred_at,'model',u.model,'grain',u.grain,'count',u.request_count,
@@ -796,7 +796,7 @@ fn logs(
         'cacheWrite',u.cache_write,'cacheWrite1h',u.cache_write_1h,'reasoning',u.reasoning),
       'cost',json_set(p.payload,'$.amountUsd',u.amount_usd,'$.pricedAt',0),
       'recordSource',u.record_source,'revision',0,'deleted',json('false'),'statusCode',u.status_code,
-      'requestMetadata',json(u.request_metadata),'modelUsage',json(u.model_usage)),t.payload
+      'requestMetadata',json((SELECT value FROM usage_metadata WHERE id=u.metadata_key)),'modelUsage',json(u.model_usage)),t.payload
       FROM page u JOIN list_prices p ON p.id=u.list_price
       LEFT JOIN record_timings t ON t.device_id=u.device_id AND t.id=u.id
       ORDER BY u.occurred_at DESC,u.id"))?;
@@ -817,7 +817,7 @@ fn detail(store: &Store, selection: &Selection, end_to_end: bool) -> Result<Valu
     let key = store
         .conn
         .prepare_cached(&format!(
-            "SELECT u.origin,u.device_id,u.id FROM usage_index u WHERE {} LIMIT 1",
+            "SELECT u.origin,u.device_id,u.id FROM usage_rows u WHERE {} LIMIT 1",
             selection.sql
         ))?
         .query_row(params_from_iter(selection.params.iter()), |r| {
@@ -840,7 +840,7 @@ fn first_date(
     timezone: chrono_tz::Tz,
 ) -> Result<Value> {
     use rusqlite::params_from_iter;
-    let mut stmt=store.conn.prepare_cached(&format!("SELECT u.occurred_at,u.grain,u.legacy_date,u.legacy_timezone FROM usage_index u WHERE {} ORDER BY u.occurred_at",selection.sql))?;
+    let mut stmt=store.conn.prepare_cached(&format!("SELECT u.occurred_at,u.grain,u.legacy_date,u.legacy_timezone FROM usage_rows u WHERE {} ORDER BY u.occurred_at",selection.sql))?;
     let mut rows = stmt.query(params_from_iter(selection.params.iter()))?;
     while let Some(row) = rows.next()? {
         let grain: String = row.get(1)?;

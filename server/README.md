@@ -50,7 +50,7 @@ docker compose up --build -d
 | `POST /v1/subscriptions/push` | 上传共享订阅和真实采样 |
 | `GET /v1/subscriptions/changes` | 分页下载共享订阅历史 |
 
-健康检查以外的接口需要 Bearer token。当前 schema 为 v10，请求协议为 v4；健康检查声明 `claude_request_timing_v2`、`subscription_history_v1`、`request_tariff_v1` 和 `model_usage_v2` 能力。升级时先更新服务端，再更新各客户端；[Image Studio 模型用量](../docs/GPT_IMG_STUDIO.md)在旧服务端上暂缓上传，其他来源继续同步。
+健康检查以外的接口需要 Bearer token。纯同步服务使用 schema v12，桌面端使用 v11，请求协议仍为 v4。健康检查声明 `claude_request_timing_v2`、`subscription_history_v1`、`request_tariff_v1` 和 `model_usage_v2` 能力。支持相应记录能力的 v10 和 v11 设备可以继续同步。涉及新增记录能力时先更新服务端，再更新各客户端。[Image Studio 模型用量](../docs/GPT_IMG_STUDIO.md)在旧服务端上暂缓上传，其他来源继续同步。
 
 Google 额度历史使用服务端能力 `google_subscription_history_v1`。升级前客户端保留 Google 待传采样，其他订阅照常同步。服务端在旧客户端的订阅目录与分页中排除 Google；新版客户端首次启用此能力时重新读取历史，按采样 ID 去重。
 
@@ -121,11 +121,15 @@ cargo run --locked -p harness-scope-service --example sync_probe -- --url http:/
 
 ## 升级、备份与恢复
 
-日常备份由 [backup.py](deploy/backup.py) 使用 SQLite Backup API 生成，`quick_check` 通过后发布。计时器每日运行，随机延迟至多 30 分钟，保留最近 14 份；异机备份需另行配置。
+Linux 备份任务需要 Python 3.9+ 和 `zstd` 命令。计时器每日运行，随机延迟至多 30 分钟。默认保留最近 14 个时间戳的快照，异机备份需另行配置。[backup.py](deploy/backup.py) 使用 SQLite Backup API 读取已提交数据，包含 WAL 中的变更。快照以 Zstandard 级别 3 压缩，解压后核对 SHA-256、`quick_check`、外键和实例元数据。原子发布 `.sqlite.zst` 后才轮换旧备份。预留足够空间同时存放两份未压缩副本和一份压缩文件。
 
 ```bash
 systemctl start harness-scope-backup.service
 journalctl -u harness-scope-backup.service -n 10 --no-pager
+# 可选，逐份转换旧定时备份，只有解压校验一致后才移除对应的未压缩文件
+runuser -u harness-scope -- python3 /opt/harness-scope/current/backup.py --compress-existing
+# 将 ARCHIVE 替换为压缩文件路径，NEW_DB 必须是私有目录内尚未使用的文件名
+python3 /opt/harness-scope/current/backup.py --restore ARCHIVE NEW_DB
 ```
 
 数据库升级先在一致性副本上验证。`--db COPY --compact` 执行迁移、VACUUM 和 WAL 截断后退出，不启动监听，只能在该数据库未被服务使用时执行。v6 升级用 [audit_v6.py](deploy/audit_v6.py) 比较升级前后副本；[audit_v4.py](deploy/audit_v4.py) 仅用于对应旧版迁移审计，不混用。
@@ -138,7 +142,20 @@ v8→v9 使用同一 `--db AFTER.db --compact` 入口，在打开查询连接前
 
 v8 或 v9 升至 v10 时，先在一致性副本上运行相同的 `--compact` 入口。纯服务器保留所有 `server_records` 与变化序号。桌面副本另加 `--local`，按日压缩用量并回收空闲页。停止写入、保留旧程序和数据库后，用同一经过验收的程序迁移正式库。核对方法见 [v10 验收](../docs/STORAGE_V10.md#成品验收)。
 
-正式切换前暂停主服务与备份任务，生成最终备份并保留旧二进制，按副本上验证的流程升级。回滚需恢复匹配的旧数据库和程序。不能只替换程序，也不能在未处理 WAL 状态时用旧主文件覆盖在线数据库。
+v10 或 v11 纯同步库升级到 [v12](../crates/core/src/schema_v12.sql) 时，`server_changes` 保留原来的 `seq` 和自增高水位，用稳定的整数 `rid` 关联 `server_facts`。修订沿用同一 `rid`，仅更高修订获得新序号。查询视图 `server_records` 按需还原记录。块号与整数关联键仅用于本库，客户端继续按原有设备 ID、记录 ID、修订和游标同步。
+
+按北京时间保留当天及之前 13 个自然日的用量原文。更早的用量和删除墓碑按日无损归档，订阅历史沿用原表。后台每次处理至多 256 条，每批间隔 1 秒，空闲或失败后等待 60 秒。按序号读取历史时最多缓存 32 个块，压缩与解压数据合计上限 16 MiB。离线 `--compact` 会先完成归档，再整理数据库。
+
+从仓库根目录对独立副本执行以下验收。对账覆盖 SQLite 完整性、外键、解压后的原文、修订、变更序号、实例和订阅。混合版本脚本会启动回环服务，模拟两台设备上传、归档、重启和分页下载。
+
+```bash
+python3 scripts/audit_storage.py COPY.db before.json
+harness-scope-service --db COPY.db --compact
+python3 scripts/audit_storage.py COPY.db after.json --compare before.json
+python3 server/deploy/verify_mixed_sync.py --v10 SERVICE_10 --v11 SERVICE_11 --v12 SERVICE_12
+```
+
+正式切换前暂停主服务与备份任务，生成最终备份并保留旧二进制，按副本上验证的流程升级。回滚需恢复匹配的旧数据库和程序。先停止写入，为当前库另做一致性备份并处理切换后已确认的变更。直接恢复旧库会丢失这些变更。不得用旧主文件覆盖在线数据库或混用其他快照的 WAL、SHM。
 
 恢复历史快照时，为 `meta.server_instance_id` 写入 JSON 字符串编码的新 UUID，再启动服务。来源设备下一次连接会重建请求镜像并补传本机事实、墓碑及共享采样；订阅历史的已下载缓存保留。只有仍持有本机数据且重新上线的设备能补齐缺失记录。
 

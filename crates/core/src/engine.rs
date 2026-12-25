@@ -123,8 +123,13 @@ impl Engine {
         let (store, _) = Self::prepare_store(path, initialize_sources)?;
         if initialize_sources {
             while crate::archive::maintain(&store)? {}
+        } else {
+            while crate::archive::maintain_server(&store)? {}
         }
         crate::schema_v9::compact(&store, initialize_sources, true)?;
+        if initialize_sources {
+            crate::compaction::completed(&store, chrono::Utc::now().timestamp())?;
+        }
         let busy: bool = store
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
@@ -132,7 +137,7 @@ impl Engine {
         Ok(())
     }
     fn prepare_store(path: &Path, initialize_sources: bool) -> Result<(Store, Registry)> {
-        let store = Store::open(path)?;
+        let store = Store::open_with_role(path, !initialize_sources)?;
         let registry = Registry::default();
         if initialize_sources {
             store
@@ -1693,6 +1698,11 @@ impl Engine {
             json!({"uploaded":uploaded,"downloaded":downloaded,"deferredClaude":deferred,"deferredTariffs":deferred_tariffs,"deferredModelUsage":deferred_models,"warning":warning,"subscriptionSync":subscription_sync,"subscriptionPending":subscription_pending}),
         )
     }
+    /// Run at most one small archive transaction per pass. The server never
+    /// starts the desktop collector, account polling or upstream synchronization.
+    pub fn archive_server_batch(&self) -> Result<bool> {
+        crate::archive::maintain_server(&*self.lock()?)
+    }
     pub fn start_background(self: &Arc<Self>) {
         crate::accounts::start_background(self);
         let weak = Arc::downgrade(self);
@@ -1709,8 +1719,13 @@ impl Engine {
                 .map(|c| c.scan_interval_seconds)
                 .unwrap_or(60);
             let _ = engine.scan(false);
-            if let Err(error) = engine.lock().and_then(|s| crate::archive::maintain(&s)) {
-                eprintln!("Archive maintenance deferred: {error:#}");
+            if let Err(error) = engine.lock().and_then(|s| {
+                if !crate::archive::maintain(&s)? {
+                    crate::compaction::check(&s, chrono::Utc::now().timestamp())?;
+                }
+                Ok(())
+            }) {
+                eprintln!("Storage maintenance deferred: {error:#}");
             }
             if engine
                 .lock()

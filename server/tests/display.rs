@@ -98,8 +98,8 @@ async fn display_permissions_and_utc8_all_device_buckets() {
             store
                 .conn
                 .execute(
-                    "insert into server_records values(?1,?2,2,?3)",
-                    params![device, id, serde_json::to_string(&rec).unwrap()],
+                    "insert into server_facts(device_id,id,revision,payload,occurred_at) values(?1,?2,2,?3,?4)",
+                    params![device, id, serde_json::to_string(&rec).unwrap(),t],
                 )
                 .unwrap();
         }

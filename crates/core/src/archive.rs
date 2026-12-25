@@ -8,6 +8,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
+// Today and the preceding 13 dates stay inline in the database's fixed zone.
+const HOT_DAYS: u64 = 14;
 const BLOCK_ROWS: usize = 256;
 const BLOCK_BYTES: usize = 1024 * 1024;
 
@@ -59,6 +61,10 @@ fn sql_error(e: anyhow::Error) -> rusqlite::Error {
 }
 
 pub(crate) fn register(conn: &Connection) -> Result<()> {
+    register_for_role(conn, false)
+}
+
+pub(crate) fn register_for_role(conn: &Connection, server: bool) -> Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_scalar_function("usage_caps", 1, flags, |c| {
         let v: serde_json::Value =
@@ -79,33 +85,55 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
     conn.create_scalar_function("observation_text", 1, flags, |c| {
         Ok(c.get::<cache_payload::Payload>(0)?.0)
     })?;
-    // A single cached block bounds memory per reader. Compare the encoded bytes too so
-    // a damaged/replaced frame cannot inherit a previous successful verification.
-    let cache = std::cell::RefCell::new(None::<(Vec<u8>, Vec<u8>, Block)>);
+    // Sequence order interleaves devices and days. Keep a small LRU only on the
+    // sync connection. Desktop and display readers retain a single block.
+    let capacity = if server { 32 } else { 1 };
+    let cache =
+        std::cell::RefCell::new(std::collections::VecDeque::<(Vec<u8>, Vec<u8>, Block)>::new());
     conn.create_scalar_function("archive_payload", 8, flags, move |c| {
         let frame = c.get_raw(0).as_blob()?;
         let digest = c.get_raw(1).as_blob()?;
         let size = c.get::<usize>(2)?;
         let count = c.get::<usize>(3)?;
+        let read = |block: &Block| -> rusqlite::Result<String> {
+            block
+                .payload(
+                    c.get(4)?,
+                    c.get_raw(5).as_str()?,
+                    c.get_raw(6).as_str()?,
+                    c.get(7)?,
+                )
+                .map(str::to_owned)
+                .map_err(sql_error)
+        };
         let mut cached = cache.borrow_mut();
-        if !cached.as_ref().is_some_and(|(f, d, b)| {
-            f == frame && d == digest && b.data.len() == size && b.rows.len() == count
+        // Match the frame as well as the digest so a damaged/replaced block
+        // cannot inherit a prior successful verification.
+        if let Some(index) = cached.iter().position(|(f, d, b)| {
+            d == digest && f == frame && b.data.len() == size && b.rows.len() == count
         }) {
+            if index != 0 {
+                let entry = cached.remove(index).unwrap();
+                cached.push_front(entry);
+            }
+        } else {
             let block = Block::decode(frame, digest, size, count).map_err(sql_error)?;
-            *cached = Some((frame.to_vec(), digest.to_vec(), block));
+            let mut bytes = frame.len()
+                + size
+                + cached
+                    .iter()
+                    .map(|(f, _, b)| f.len() + b.data.len())
+                    .sum::<usize>();
+            while cached.len() >= capacity || bytes > 16 * BLOCK_BYTES {
+                let Some((f, _, b)) = cached.pop_back() else {
+                    // Serve an oversized individual record without retaining it.
+                    return read(&block);
+                };
+                bytes -= f.len() + b.data.len();
+            }
+            cached.push_front((frame.to_vec(), digest.to_vec(), block));
         }
-        cached
-            .as_ref()
-            .unwrap()
-            .2
-            .payload(
-                c.get(4)?,
-                c.get_raw(5).as_str()?,
-                c.get_raw(6).as_str()?,
-                c.get(7)?,
-            )
-            .map(str::to_owned)
-            .map_err(sql_error)
+        read(&cached[0].2)
     })?;
     Ok(())
 }
@@ -177,6 +205,39 @@ fn observations(store: &Store, table: &str, time: &str, cutoff: i64) -> Result<b
     Ok(!rows.is_empty())
 }
 
+fn cutoff(zone: Tz, now: chrono::DateTime<Utc>) -> Result<i64> {
+    let date = now
+        .with_timezone(&zone)
+        .date_naive()
+        .checked_sub_days(Days::new(HOT_DAYS - 1))
+        .context("Invalid archive date")?;
+    // Earliest valid instant of the cutoff date, including DST gaps at midnight.
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap();
+    (0..=1440)
+        .find_map(|minutes| {
+            zone.from_local_datetime(&(midnight + chrono::Duration::minutes(minutes)))
+                .earliest()
+        })
+        .context("Invalid archive cutoff")
+        .map(|t| t.timestamp())
+}
+
+pub(crate) fn maintain_server(store: &Store) -> Result<bool> {
+    let zone = chrono_tz::Asia::Shanghai;
+    let boundary = cutoff(zone, Utc::now())?;
+    store.transaction(|| {
+        let changed = archive_facts(store, "server_facts", "server", zone, boundary)?;
+        // Revisions can make a block partly obsolete. Retain it until every
+        // remaining reference has been replaced.
+        store.conn.execute(
+            "DELETE FROM archive_chunks WHERE origin='server' AND NOT EXISTS(
+            SELECT 1 FROM server_facts WHERE chunk_id=archive_chunks.id)",
+            [],
+        )?;
+        Ok(changed)
+    })
+}
+
 /// One bounded batch per origin. Offline compaction drains the same resumable work.
 pub(crate) fn maintain(store: &Store) -> Result<bool> {
     store.transaction(||{
@@ -185,15 +246,12 @@ pub(crate) fn maintain(store: &Store) -> Result<bool> {
             None=>{let name=store.config()?.timezone;store.set_meta("archive_timezone",&name)?;name}
         };
         let zone:Tz=name.parse()?;
-        let date=Utc::now().with_timezone(&zone).date_naive().checked_sub_days(Days::new(30)).context("Invalid archive date")?;
-        // Earliest valid instant of the cutoff date, including DST gaps at midnight.
-        let midnight=date.and_hms_opt(0,0,0).unwrap();
-        let cutoff=(0..=1440).find_map(|minutes|zone.from_local_datetime(&(midnight+chrono::Duration::minutes(minutes))).earliest()).context("Invalid archive cutoff")?.timestamp();
+        let cutoff=cutoff(zone, Utc::now())?;
         let local=archive_facts(store,"local_facts","local",zone,cutoff)?;
         let remote=archive_facts(store,"mirror_facts","remote",zone,cutoff)?;
         let accounts=observations(store,"provider_account_observations","observed_at_ms",cutoff*1000)?;
         let subscriptions=observations(store,"subscription_observations","CASE WHEN typeof(payload)='text' THEN json_extract(payload,'$.observedAtMs') END",cutoff*1000)?;
-        store.conn.execute_batch("DELETE FROM archive_chunks WHERE NOT EXISTS(SELECT 1 FROM local_facts WHERE chunk_id=archive_chunks.id) AND NOT EXISTS(SELECT 1 FROM mirror_facts WHERE chunk_id=archive_chunks.id);")?;
+        store.conn.execute_batch("DELETE FROM archive_chunks WHERE origin IN ('local','remote') AND NOT EXISTS(SELECT 1 FROM local_facts WHERE chunk_id=archive_chunks.id) AND NOT EXISTS(SELECT 1 FROM mirror_facts WHERE chunk_id=archive_chunks.id);")?;
         Ok(local||remote||accounts||subscriptions)
     })
 }

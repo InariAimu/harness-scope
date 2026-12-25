@@ -41,12 +41,29 @@ async fn main() -> anyhow::Result<()> {
         engine.start_background();
         harness_scope_service::local_router(engine)
     } else {
-        harness_scope_service::server_router_with_display(
+        let worker = Arc::downgrade(&engine);
+        let router = harness_scope_service::server_router_with_display(
             engine,
             args.token
                 .ok_or_else(|| anyhow::anyhow!("HARNESS_SCOPE_TOKEN or --token is required"))?,
             args.display_token,
-        )?
+        )?;
+        std::thread::spawn(move || loop {
+            let Some(engine) = worker.upgrade() else {
+                break;
+            };
+            let delay = match engine.archive_server_batch() {
+                Ok(true) => 1,
+                Ok(false) => 60,
+                Err(e) => {
+                    eprintln!("Server archive deferred: {e:#}");
+                    60
+                }
+            };
+            drop(engine);
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+        });
+        router
     };
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     println!(

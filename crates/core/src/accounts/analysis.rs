@@ -342,7 +342,7 @@ fn calculate(store: &Store, query: &Query) -> Result<Value> {
             "SELECT CASE WHEN u.origin='local'
                 THEN (SELECT r.payload FROM records r WHERE r.device_id=u.device_id AND r.id=u.id)
                 ELSE (SELECT r.payload FROM remote_records r WHERE r.device_id=u.device_id AND r.id=u.id)
-             END FROM usage_index u WHERE {} AND u.occurred_at>?", selected.sql
+             END FROM usage_rows u WHERE {} AND u.occurred_at>?", selected.sql
         ))?;
         let mut parameters = selected.params.clone();
         parameters.push((start / 1000).into());

@@ -31,44 +31,63 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_role(path, false)
+    }
+    pub(crate) fn open_with_role(path: &Path, server: bool) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?
         }
         let conn = Connection::open(path)?;
-        crate::archive::register(&conn)?;
+        crate::archive::register_for_role(&conn, server)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "page_size", crate::schema_v9::PAGE_SIZE)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?;
         let migration = (|| -> Result<()> {
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             anyhow::ensure!(
-                version <= 10,
+                version <= 12,
                 "Database schema is newer than this application"
             );
-            if version == 10 {
+            if version == 12 || (version == 11 && !server) {
                 return Ok(());
             }
-            let existing: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table') OR (SELECT page_size FROM pragma_page_size)<>?1",
-                [crate::schema_v9::PAGE_SIZE],
-                |r| r.get(0),
-            )?;
-            conn.execute_batch(include_str!("schema.sql"))?;
-            if version < 9 {
-                crate::schema_v9::migrate(&conn, existing)?;
-            }
-            crate::query_store::install(&conn, version)?;
-            crate::upgrade::install(&conn, version)?;
-            crate::schema_v7::migrate(&conn, version)?;
-            conn.execute_batch(include_str!("schema_v10.sql"))?;
-            crate::query_store::install_v10(&conn)?;
-            if existing {
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta VALUES('storage_v9_compaction_pending','true')",
-                    [],
+            if version < 10 {
+                let existing: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table')
+                     OR (SELECT page_size FROM pragma_page_size)<>?1",
+                    [crate::schema_v9::PAGE_SIZE],
+                    |r| r.get(0),
                 )?;
+                conn.execute_batch(include_str!("schema.sql"))?;
+                if version < 9 {
+                    crate::schema_v9::migrate(&conn, existing)?;
+                }
+                crate::query_store::install(&conn, version)?;
+                crate::upgrade::install(&conn, version)?;
+                crate::schema_v7::migrate(&conn, version)?;
+                conn.execute_batch(include_str!("schema_v10.sql"))?;
+                if existing {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta VALUES('storage_v9_compaction_pending','true')",
+                        [],
+                    )?;
+                }
             }
-            conn.execute_batch("PRAGMA user_version=10;")?;
+            if version < 11 {
+                crate::query_store::install_v11(&conn, version < 10)?;
+                conn.execute_batch("PRAGMA user_version=11;")?;
+            }
+            if server {
+                conn.execute_batch(include_str!("schema_v12.sql"))?;
+                let missing: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM server_facts f LEFT JOIN server_changes c
+                     USING(rid) WHERE c.seq IS NULL)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(!missing, "Server record without a change sequence");
+                conn.execute_batch("PRAGMA user_version=12;")?;
+            }
             Ok(())
         })();
         if let Err(error) = migration {

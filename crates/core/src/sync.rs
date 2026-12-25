@@ -223,6 +223,7 @@ pub fn push(store: &Store, request: PushRequest) -> Result<PushResponse> {
             "Request metadata requires protocol v3"
         );
     }
+    let archived = store.schema_version()? >= 12;
     store.transaction(||{
         store.conn.execute("INSERT INTO devices(id,name) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET name=excluded.name",params![request.device_id,request.device_name])?;
         let mut accepted=Vec::new();
@@ -234,8 +235,18 @@ pub fn push(store: &Store, request: PushRequest) -> Result<PushResponse> {
             if let Some(old)=&old{if old.revision==r.revision{anyhow::ensure!(*old==r,"Revision conflict for {}",r.id)}}
             if old.as_ref().is_none_or(|old|r.revision>old.revision){
                 let payload=serde_json::to_string(&r)?;
-                store.conn.execute("INSERT INTO server_records(device_id,id,revision,payload) VALUES(?1,?2,?3,?4) ON CONFLICT(device_id,id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",params![r.device_id,r.id,r.revision,payload])?;
-                store.conn.execute("INSERT OR REPLACE INTO server_changes(device_id,id) VALUES(?1,?2)",params![r.device_id,r.id])?;
+                if archived {
+                    let rid: i64 = store.conn.query_row(
+                        "INSERT INTO server_facts(device_id,id,revision,occurred_at,payload)
+                         VALUES(?1,?2,?3,?4,?5) ON CONFLICT(device_id,id) DO UPDATE SET
+                         revision=excluded.revision,occurred_at=excluded.occurred_at,
+                         payload=excluded.payload,chunk_id=NULL,slot=NULL RETURNING rid",
+                        params![r.device_id,r.id,r.revision,r.occurred_at,payload], |row|row.get(0))?;
+                    store.conn.execute("INSERT OR REPLACE INTO server_changes(rid) VALUES(?)",[rid])?;
+                } else {
+                    store.conn.execute("INSERT INTO server_records(device_id,id,revision,payload) VALUES(?1,?2,?3,?4) ON CONFLICT(device_id,id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",params![r.device_id,r.id,r.revision,payload])?;
+                    store.conn.execute("INSERT OR REPLACE INTO server_changes(device_id,id) VALUES(?1,?2)",params![r.device_id,r.id])?;
+                }
             }
             accepted.push(Ack{id:r.id,revision:r.revision});
         }
@@ -247,9 +258,12 @@ pub fn changes(store: &Store, after: i64, limit: usize) -> Result<ChangesRespons
         after >= 0 && limit > 0 && limit <= 500,
         "Invalid changes cursor/limit"
     );
-    let mut stmt = store
-        .conn
-        .prepare("SELECT c.seq,r.payload FROM server_changes c JOIN server_records r ON r.device_id=c.device_id AND r.id=c.id WHERE c.seq>?1 ORDER BY c.seq LIMIT ?2")?;
+    let mut stmt = store.conn.prepare(if store.schema_version()? >= 12 {
+        "SELECT c.seq,r.payload FROM server_changes c JOIN server_records r ON r.rid=c.rid
+         WHERE c.seq>?1 ORDER BY c.seq LIMIT ?2"
+    } else {
+        "SELECT c.seq,r.payload FROM server_changes c JOIN server_records r ON r.device_id=c.device_id AND r.id=c.id WHERE c.seq>?1 ORDER BY c.seq LIMIT ?2"
+    })?;
     let rows = stmt
         .query_map(params![after, limit + 1], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))

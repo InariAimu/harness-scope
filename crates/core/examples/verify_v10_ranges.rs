@@ -8,7 +8,7 @@ use std::{env, path::PathBuf, time::Instant};
 fn main() -> Result<()> {
     let path = PathBuf::from(env::args().nth(1).context("Pass an offline v10 copy")?);
     ensure!(path.is_file(), "Missing database copy");
-    let engine = Engine::open_sync_server(&path)?;
+    let engine = Engine::open(&path)?;
     let store = engine.lock()?;
     let zone: chrono_tz::Tz = store.config()?.timezone.parse()?;
     let now = Utc::now().with_timezone(&zone);

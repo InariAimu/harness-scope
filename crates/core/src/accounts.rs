@@ -371,7 +371,7 @@ pub(crate) fn execute(engine: &Engine, vault: &Vault, name: &str, args: Value) -
         "provider_account_routes" => {
             let store = engine.read_lock()?;
             let selected = Selection::new(&store, &json!({"scope":"all"}), i64::MIN, i64::MAX)?;
-            let mut statement = store.conn.prepare_cached(&format!("SELECT u.harness,COALESCE(u.provider,u.harness||' (Session)'),COUNT(*) FROM usage_index u WHERE {} AND (u.provider IS NOT NULL OR u.harness IN ('gemini','antigravity')) GROUP BY u.harness,u.provider ORDER BY u.harness,u.provider", selected.sql))?;
+            let mut statement = store.conn.prepare_cached(&format!("SELECT u.harness,COALESCE(u.provider,u.harness||' (Session)'),COUNT(*) FROM usage_rows u WHERE {} AND (u.provider IS NOT NULL OR u.harness IN ('gemini','antigravity')) GROUP BY u.harness,u.provider ORDER BY u.harness,u.provider", selected.sql))?;
             let rows = statement.query_map(rusqlite::params_from_iter(selected.params.iter()), |r| Ok(json!({"harness":r.get::<_,String>(0)?,"provider":r.get::<_,String>(1)?,"records":r.get::<_,i64>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
             Ok(json!(rows))
         }

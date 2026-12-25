@@ -128,7 +128,7 @@ fn version_one_upgrade_preserves_facts_outbox_and_exact_costs_and_restarts_once(
         s.conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        10
+        11
     );
 }
 
@@ -421,7 +421,7 @@ fn archive_cutoff_failure_retry_and_cold_queries_preserve_sync_authority() {
         .from_utc_datetime(
             &Utc::now()
                 .date_naive()
-                .checked_sub_days(Days::new(30))
+                .checked_sub_days(Days::new(13))
                 .unwrap()
                 .and_hms_opt(0, 0, 0)
                 .unwrap(),
@@ -434,6 +434,17 @@ fn archive_cutoff_failure_retry_and_cold_queries_preserve_sync_authority() {
         record(&own, "warm", cutoff),
     ] {
         s.upsert(r, "fixture").unwrap();
+    }
+    for (id, timestamp) in [("cold", cutoff * 1000 - 1), ("warm", cutoff * 1000)] {
+        let raw = json!({"observedAtMs":timestamp}).to_string();
+        s.conn.execute("INSERT INTO provider_account_observations(refresh_id,account_id,provider,observed_at_ms,payload)
+            VALUES(?1,'account','provider',?2,?3)", rusqlite::params![id, timestamp, raw]).unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO subscription_observations VALUES(?1,'subscription',?2,?3,1)",
+                rusqlite::params![id, own, raw],
+            )
+            .unwrap();
     }
     let before = s.usage_version().unwrap();
     let queued = s.pending().unwrap();
@@ -454,6 +465,16 @@ fn archive_cutoff_failure_retry_and_cold_queries_preserve_sync_authority() {
     let s = Store::open(&path).unwrap();
     assert_eq!(s.usage_version().unwrap(), before);
     assert_eq!(s.pending().unwrap(), queued);
+    for (id, kind, timestamp) in [
+        ("cold", "blob", cutoff * 1000 - 1),
+        ("warm", "text", cutoff * 1000),
+    ] {
+        let raw = json!({"observedAtMs":timestamp}).to_string();
+        assert!(s.conn.query_row("SELECT typeof(a.payload)=?2 AND typeof(b.payload)=?2
+            AND observation_text(a.payload)=?3 AND observation_text(b.payload)=?3 AND b.pending=1
+            FROM provider_account_observations a JOIN subscription_observations b ON b.id=a.refresh_id
+            WHERE b.id=?1",rusqlite::params![id,kind,raw],|r|r.get::<_,bool>(0)).unwrap());
+    }
     assert_eq!(
         s.conn
             .query_row(
@@ -495,6 +516,108 @@ fn archive_cutoff_failure_retry_and_cold_queries_preserve_sync_authority() {
     s.requeue_all().unwrap();
     assert_eq!(s.pending_count().unwrap(), 3);
     assert!(s.record("second").unwrap().is_some());
+}
+
+#[test]
+fn v10_dictionary_upgrade_preserves_cold_mirrors_pending_facts_and_filters() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v10.db");
+    let s = Store::open(&path)?;
+    let own = s.device_id()?;
+    let mut local = record(&own, "same-id", 100);
+    local.session_id = Some("001".into());
+    local.request_metadata = Some(RequestMetadata {
+        reasoning_effort: Some("high".into()),
+        ..Default::default()
+    });
+    s.upsert(local.clone(), "first")?;
+    let mut remote = local.clone();
+    remote.device_id = "other".into();
+    s.conn.execute(
+        "INSERT INTO remote_records VALUES('other','same-id',1,?)",
+        [serde_json::to_string(&remote)?],
+    )?;
+    let mut missing = record(&own, "null", 101);
+    missing.session_id = None;
+    s.upsert(missing, "second")?;
+    s.set_meta("download_cursor", &4321)?;
+    drop(s);
+    Engine::compact_database(&path, true)?;
+    let s = Store::open(&path)?;
+    let version = s.usage_version()?;
+    let queued = s.pending()?;
+    let logs = |s: &Store| query::query(s, "logs", &json!({"scope":"all"}));
+    let before = logs(&s)?;
+    // Materialize a v10 projection while retaining its NULL inline payloads.
+    s.conn.execute_batch(
+        "
+        CREATE TABLE old_projection AS SELECT * FROM usage_index;
+        DROP VIEW usage_index;
+        DROP TRIGGER usage_index_local_facts_INSERT;
+        DROP TRIGGER usage_index_local_facts_UPDATE;
+        DROP TRIGGER usage_index_local_facts_DELETE;
+        DROP TRIGGER usage_index_mirror_facts_INSERT;
+        DROP TRIGGER usage_index_mirror_facts_UPDATE;
+        DROP TRIGGER usage_index_mirror_facts_DELETE;
+        DROP TABLE usage_rows;
+        DROP TABLE usage_sessions;
+        DROP TABLE usage_metadata;
+        ALTER TABLE old_projection RENAME TO usage_index;
+        PRAGMA user_version=10;
+        CREATE TABLE usage_metadata(conflict TEXT);",
+    )?;
+    drop(s);
+    assert!(Store::open(&path).is_err());
+    let conn = rusqlite::Connection::open(&path)?;
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        10
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM usage_index", [], |r| r
+            .get::<_, i64>(0))?,
+        3
+    );
+    conn.execute_batch("DROP TABLE usage_metadata;")?;
+    drop(conn);
+    let s = Store::open(&path)?;
+    assert_eq!(s.usage_version()?, version);
+    assert_eq!(s.meta::<i64>("download_cursor")?, Some(4321));
+    assert_eq!(s.pending()?, queued);
+    assert_eq!(logs(&s)?, before);
+    assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM usage_sessions),
+        (SELECT count(*) FROM usage_metadata),(SELECT count(*) FROM local_facts WHERE payload IS NULL),
+        (SELECT count(*) FROM mirror_facts WHERE payload IS NULL)", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?, (1,1,2,1));
+    let count = |args| {
+        query::query(&s, "logs", &args).unwrap()["total"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(count(json!({"scope":"all","sessionId":"001"})), 2);
+    assert_eq!(count(json!({"scope":"all","sessionId":"1"})), 0);
+    local.session_id = Some("1".into());
+    local.request_metadata = None;
+    s.upsert(local, "first")?;
+    assert_eq!(
+        count(json!({"scope":"all","sessionIds":["001","missing"]})),
+        1
+    );
+    assert_eq!(count(json!({"scope":"all","sessionIds":["001","1"]})), 2);
+    assert!(s.conn.query_row(
+        "SELECT request_metadata IS NULL FROM usage_index
+        WHERE origin='local' AND id='same-id'",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
+    assert_eq!(
+        s.pending()?
+            .iter()
+            .find(|r| r.id == "same-id")
+            .unwrap()
+            .revision,
+        2
+    );
+    Ok(())
 }
 
 #[test]

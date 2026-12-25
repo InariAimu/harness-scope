@@ -14,6 +14,7 @@ binary="$base/build-target/release/harness-scope-service"
 site="/etc/nginx/sites-available/$domain"
 enabled="/etc/nginx/sites-enabled/$domain"
 test -x "$binary"
+command -v zstd >/dev/null || { echo 'Install zstd for verified SQLite backups' >&2; exit 1; }
 if ! id harness-scope >/dev/null 2>&1; then
     useradd --system --home-dir /var/lib/harness-scope --shell /usr/sbin/nologin harness-scope
 fi
