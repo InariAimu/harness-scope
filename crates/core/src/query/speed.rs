@@ -159,10 +159,16 @@ impl Accumulator {
         self.estimated_samples += usize::from(estimated);
     }
     fn finish(self) -> Statistics {
-        let speed_mean =
-            (self.generation_ms > 0.0).then(|| self.output * 1000.0 / self.generation_ms);
-        let first_mean =
-            (!self.firsts.is_empty()).then(|| self.first_ms / self.firsts.len() as f64 / 1000.0);
+        let speed_mean = if self.generation_ms > 0.0 {
+            Some(self.output * 1000.0 / self.generation_ms)
+        } else {
+            None
+        };
+        let first_mean = if self.firsts.is_empty() {
+            None
+        } else {
+            Some(self.first_ms / self.firsts.len() as f64 / 1000.0)
+        };
         Statistics {
             speed: distribution(self.speeds, speed_mean),
             ttft: distribution(self.firsts, first_mean),
