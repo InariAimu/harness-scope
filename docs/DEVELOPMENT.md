@@ -77,7 +77,7 @@ NSIS 安装包位于 `target/release/bundle/nsis/`。安装范围为当前 Windo
 工作流以选定提交为源，在 runner 内创建与应用版本一致的本地标签来生成正式构建标识。已有标签若指向其他提交会拒绝构建。流程仅上传 Actions artifacts，不修改远程标签或发布 Release；应先完成所有平台构建及同一提交的 `checks`，再发布：
 
 ```powershell
-$tag = 'v0.3.1' # 替换为已同步的应用版本。
+$tag = 'v' + (Get-Content package.json -Raw | ConvertFrom-Json).version
 gh workflow run release.yml --ref main -f "tag=$tag"
 gh run list --workflow release.yml
 $runId = '替换为实际成功的运行 ID'
